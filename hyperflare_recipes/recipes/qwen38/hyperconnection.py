@@ -58,6 +58,30 @@ def packed_down_projection(module: torch.nn.Module) -> torch.Tensor:
     return packed
 
 
+def prepare_breeze_mix(module: torch.nn.Module, *, max_rows: int) -> object:
+    """Prepare one Breeze ``Mix`` in place on a loader-owned hyperconnection module."""
+    existing = getattr(module, "breeze_mix", None)
+    if existing is not None:
+        if existing.max_rows < max_rows:
+            raise ValueError(
+                f"requested Breeze mix max_rows {max_rows} exceeds already-packed capacity {existing.max_rows}"
+            )
+        return existing
+    from breeze import mix
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    down = module.input_mix_weight_down.weight.detach()
+    up = module.input_mix_weight_up.weight.detach()
+    inject = None if module.block_inject_weight is None else module.block_inject_weight.weight.detach()
+    for tensor in (module.hc_norm.weight.detach(), down, up, inject):
+        if tensor is not None:
+            record_numeric_tensor(tensor)
+    prepared = mix.prepare(down, up, inject, streams=int(module.hc_count), max_rows=int(max_rows), in_place=True)
+    record_numeric_tensor(prepared.up)
+    module.breeze_mix = prepared
+    return prepared
+
+
 @dataclass(frozen=True)
 class HyperconnectionScratch:
     """Shared activations and transient storage for serialized mixers.
@@ -140,15 +164,68 @@ class PreparedHyperconnection:
     ) -> None:
         if module.hc_count != 4 or module.hidden_size != 2560:
             raise ValueError("Qwen hyperconnection requires four streams of width 2560")
+        self.tokens = scratch.normalized.shape[0]
+        self.eps = float(module.hc_norm.eps)
+        breeze = getattr(session, "breeze", None)
+        self._breeze = breeze is not None
+        if self._breeze:
+            from breeze import mix
+            from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+            from ignition.preparation.breeze import BreezeBuffers, breeze_op_key
+            from ignition.preparation.persistent import persistent_copy
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            self.streams = int(module.hc_count)
+            self.hidden_size = int(module.hidden_size)
+            self.hc_norm_weight = module.hc_norm.weight.detach()
+            self.has_injection = module.block_inject_weight is not None
+            down = module.input_mix_weight_down.weight.detach()
+            up = module.input_mix_weight_up.weight.detach()
+            inject = None if not self.has_injection else module.block_inject_weight.weight.detach()
+            for tensor in (self.hc_norm_weight, down, up, inject):
+                if tensor is not None:
+                    record_numeric_tensor(tensor)
+            mix_key = ("mix", down.data_ptr(), up.data_ptr(), 0 if inject is None else inject.data_ptr())
+            preprepared = getattr(module, "breeze_mix", None)
+            if preprepared is not None:
+                if self.tokens > preprepared.max_rows:
+                    raise ValueError(
+                        f"hyperconnection tokens {self.tokens} exceed loader-prepared Breeze max_rows "
+                        f"{preprepared.max_rows}"
+                    )
+                self._mix = preprepared
+            else:
+                keep = (down, up) if inject is None else (down, up, inject)
+                self._mix = breeze.get_or_prepare_rows(
+                    mix_key,
+                    self.tokens,
+                    lambda max_rows: mix.prepare(
+                        down, persistent_copy(up), inject, streams=self.streams, max_rows=max_rows, in_place=True
+                    ),
+                    keep=keep,
+                )
+            record_numeric_tensor(self._mix.up)
+            self._mix_key = breeze_op_key(self._mix)
+            declare(session, (mix.tune_entry(self._mix, (self.tokens,)),))
+            self._mix_buffers = BreezeBuffers(
+                breeze,
+                session,
+                lambda m=self._mix: ((sz := mix.sizes(m)).workspace, sz.state),
+            )
+            self._plain_norm = PreparedRMSNorm(
+                scratch.normalized, self.hc_norm_weight, scratch.normalized,
+                eps=self.eps, session=session, name=f"{name}.norm",
+                zero_centered=True, group=self.hidden_size, rows=self.tokens * self.streams,
+            )
+            self._combine_norm = None
+            return
         self.scratch = scratch
-        self.eps = module.hc_norm.eps
         self.norm_gain = normalization_gain(module)
         device = scratch.normalized.device
         if self.norm_gain.device != device or device.type != "cuda":
             raise ValueError("hyperconnection weights and scratch must share a CUDA device")
         if tuple(self.norm_gain.shape) != (10240,):
             raise ValueError("hyperconnection norm weight must have 10240 elements")
-        self.tokens = scratch.normalized.shape[0]
         self.lowrank = module.input_mix_weight_down.weight.shape[0]
         if scratch.bottleneck.shape[1] != self.lowrank:
             raise ValueError("hyperconnection weights and scratch have different lowrank widths")
@@ -203,6 +280,17 @@ class PreparedHyperconnection:
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
                              name: str) -> None:
+        if self._breeze:
+            from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+
+            if not self.has_injection:
+                raise ValueError("the final hyperconnection mixer has no residual injection")
+            self._combine_norm = PreparedRMSNorm(
+                priming_state, following.hc_norm_weight, priming_state,
+                eps=following.eps, session=session, name=name,
+                zero_centered=True, group=self.hidden_size, form_name="gated", rows=self.tokens * self.streams,
+            )
+            return
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
@@ -222,6 +310,11 @@ class PreparedHyperconnection:
         self.plans["combine_norm"] = plan
 
     def functional(self, *, session):
+        if self._breeze:
+            self._plain_norm.functional(session=session)
+            if self._combine_norm is not None:
+                self._combine_norm.functional(session=session)
+            return self
         self.has_injection = self.injection is not None
         self.down.functional(session=session)
         self.gate.functional(session=session)
@@ -233,6 +326,18 @@ class PreparedHyperconnection:
         self.scratch = self.injection = None
 
     def mix_runtime(self, residual, normalized=None):
+        if self._breeze:
+            if normalized is None:
+                normalized = self._plain_norm(residual)
+            out = torch.empty((self.tokens, self.hidden_size), dtype=torch.bfloat16, device=residual.device)
+            inject_out = (
+                torch.empty((self.tokens, self.streams), dtype=torch.bfloat16, device=residual.device)
+                if self.has_injection
+                else None
+            )
+            ws, st = self._mix_buffers.get()
+            torch.ops.breeze.mix(normalized, self._mix_key, out, inject_out=inject_out, workspace=ws, state=st)
+            return out, inject_out
         if normalized is None:
             normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=residual.device)
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(
@@ -246,10 +351,19 @@ class PreparedHyperconnection:
         return self.gate(bottleneck, normalized), injection
 
     def combine_runtime(self, residual, block_output, injection):
+        if self._breeze:
+            scale = 2.0 * torch.sigmoid(injection.float() * (1.0 / self.streams))
+            combined = residual.view(self.tokens, self.streams, self.hidden_size).float()
+            combined = combined + block_output.float().unsqueeze(1) * scale.unsqueeze(-1)
+            return combined.to(torch.bfloat16).flatten(1)
         combined = torch.empty_like(residual)
         return hc.run_combine(residual, block_output, injection, plan=self.plans["combine"], out=combined)
 
     def combine_norm_runtime(self, residual, block_output, injection):
+        if self._breeze:
+            if self._combine_norm is None:
+                raise RuntimeError("prepare_combine_norm must precede combine_norm_runtime")
+            return self._combine_norm(block_output, residual, scale_logits=injection)
         combined = torch.empty_like(residual)
         normalized = torch.empty_like(residual)
         return hc.run_combine_norm(residual, block_output, injection, self.following.norm_gain,

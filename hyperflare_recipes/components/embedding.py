@@ -8,6 +8,7 @@ import torch
 from b12x.preparation import PreparedCall
 from b12x.sequence import embedding
 
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 from hyperflare_recipes.components.collectives import PreparedChunkedAllGather
 
@@ -22,6 +23,11 @@ class PreparedEmbedding:
     def __init__(self, weight, ids, output, *, session, name, num_rows=None):
         self.weight, self.ids, self.output, self.num_rows = weight, ids, output, num_rows
         self.arguments = {"out": output, "num_rows": num_rows}
+        self._breeze = getattr(session, "breeze", None) is not None
+        if self._breeze:
+            record_numeric_tensor(weight)
+            self.plan = None
+            return
         self.plan = embedding.plan(embedding.query_from_call(weight, ids, **self.arguments), device=weight.device)
         def prepare(state):
             prime_ids = torch.zeros_like(ids)
@@ -47,6 +53,19 @@ class PreparedEmbedding:
             ids = token_ids
         ids = self.ids if ids is None else ids
         num_rows = self.num_rows if num_rows is None else num_rows
+        if self._breeze:
+            vocab = self.weight.shape[0]
+            gathered = torch.index_select(self.weight, 0, ids.clamp(0, vocab - 1))
+            valid = (ids >= 0) & (ids < vocab)
+            if num_rows is not None:
+                valid = valid & (
+                    torch.arange(ids.shape[0], dtype=torch.int32, device=ids.device) < num_rows.to(torch.int32)
+                )
+            result = torch.where(valid[:, None], gathered, 0)
+            if self.output is not None:
+                self.output.copy_(result)
+                return self.output
+            return result
         output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout

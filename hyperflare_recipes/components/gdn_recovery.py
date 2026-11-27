@@ -14,7 +14,8 @@ state once instead of writing it once per token.
 
 The arithmetic follows b12x's CuTe Qwen recurrence: L2-normalized Q (scaled by
 1/sqrt(128)) and K with epsilon 1e-6, decay exp(-exp(A_log) * softplus(a +
-dt_bias)), the update gate sigmoid(b) rounded through BF16, then per token
+dt_bias)), the update gate sigmoid(b) (rounded through BF16 when ``round_beta``
+is enabled to match b12x, or kept in FP32 to match Breeze), then per token
 S = decay * S; delta = (v - S k) * beta; S += delta k^T; o = S q.
 """
 
@@ -46,7 +47,8 @@ _CONV_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 def _prepare_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs, Queries, Keys, Decay, Beta,
                     mixed_stride, a_stride, b_stride, slot_stride,
                     KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
-                    WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, GROUP: tl.constexpr):
+                    WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, GROUP: tl.constexpr,
+                    BETA_BF16: tl.constexpr = True):
     position, request_key = tl.program_id(0), tl.program_id(1)
     request = request_key // KEY_HEADS
     key_head = request_key % KEY_HEADS
@@ -72,7 +74,9 @@ def _prepare_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs, Queries, 
             softplus = tl.where(a <= 20.0, libdevice.log1p(tl.exp(a)), a)
             decay = tl.exp(-a_scale * softplus)
             gate = tl.load(B + token * b_stride + head, live, other=0).to(tl.float32)
-            beta = (1.0 / (1.0 + tl.exp(-gate))).to(tl.bfloat16)
+            beta = 1.0 / (1.0 + tl.exp(-gate))
+            if BETA_BF16:
+                beta = beta.to(tl.bfloat16)
             tl.store(Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position, decay, live)
             tl.store(Beta + (request * VALUE_HEADS + head) * WINDOW + position, beta, live)
 
@@ -86,7 +90,8 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
                               WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr,
                               INPUT_STRIDE: tl.constexpr, STATE_STRIDE: tl.constexpr,
                               STATE_CHANNEL_STRIDE: tl.constexpr, STATE_POSITION_STRIDE: tl.constexpr,
-                              STATE_COLUMNS: tl.constexpr, MAX_SEQS: tl.constexpr, MAX_TOKENS: tl.constexpr, BLOCK_T: tl.constexpr):
+                              STATE_COLUMNS: tl.constexpr, MAX_SEQS: tl.constexpr, MAX_TOKENS: tl.constexpr,
+                              BLOCK_T: tl.constexpr, BETA_BF16: tl.constexpr = True):
     _speculative_decode_short_conv_kernel(
         Projected, Weight, Starts, ConvSlots, Fresh, Accepted, NumSeqs, NumTokens, ConvState, Mixed,
         CHANNELS=(2 * KEY_HEADS + VALUE_HEADS) * 128, STATE_LENGTH=3, STATE_CAPACITY=STATE_COLUMNS,
@@ -124,7 +129,9 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
                 softplus = tl.where(a <= 20.0, libdevice.log1p(tl.exp(a)), a)
                 decay = tl.exp(-a_scale * softplus)
                 gate = tl.load(B + tokens * b_stride + value_head, live, other=0).to(tl.float32)
-                beta = (1.0 / (1.0 + tl.exp(-gate))).to(tl.bfloat16)
+                beta = 1.0 / (1.0 + tl.exp(-gate))
+                if BETA_BF16:
+                    beta = beta.to(tl.bfloat16)
                 tl.store(Decay + (request * VALUE_HEADS + value_head) * RECORD_WIDTH + positions, decay, live)
                 tl.store(Beta + (request * VALUE_HEADS + value_head) * WINDOW + positions, beta, live)
 
@@ -134,7 +141,8 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
 def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, Delta, Keys, Decay, Queries, Beta,
             mixed_stride, a_stride, b_stride, state_stride, slot_stride,
             KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
-            WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, ROWS: tl.constexpr, IN_PLACE: tl.constexpr, PRECOMPUTED: tl.constexpr):
+            WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, ROWS: tl.constexpr, IN_PLACE: tl.constexpr,
+            PRECOMPUTED: tl.constexpr, BETA_BF16: tl.constexpr = True):
     tile, request_head = tl.program_id(0), tl.program_id(1)
     request = request_head // VALUE_HEADS
     head = request_head % VALUE_HEADS
@@ -175,7 +183,9 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
                         softplus = tl.where(a <= 20.0, libdevice.log1p(tl.exp(a)), a)
                         decay = tl.exp(-a_scale * softplus)
                         gate = tl.load(B + token * b_stride + head).to(tl.float32)
-                        beta = (1.0 / (1.0 + tl.exp(-gate))).to(tl.bfloat16).to(tl.float32)
+                        beta = 1.0 / (1.0 + tl.exp(-gate))
+                        if BETA_BF16:
+                            beta = beta.to(tl.bfloat16).to(tl.float32)
                     value = tl.load(Mixed + token * mixed_stride + 2 * KEY_HEADS * 128 + head * 128 + rows).to(tl.float32)
                     state = state * decay
                     delta = (value - tl.sum(state * k[None, :], 1)) * beta
@@ -284,7 +294,7 @@ class PreparedRecoveredRecurrence:
     """
 
     def __init__(self, *, mixed_qkv, a, b, A_log, dt_bias, state, metadata, output, records: GDNRecords | None,
-                 key_heads: int, value_heads: int, convolution=None, buffers=None):
+                 key_heads: int, value_heads: int, convolution=None, buffers=None, round_beta: bool = True):
         sequences = metadata.query_start_loc.numel() - 1
         width = metadata.state_indices.shape[1]
         record_width = width if records is None else records.delta.shape[2]
@@ -306,8 +316,9 @@ class PreparedRecoveredRecurrence:
             raise ValueError("fused GDN convolution requires multi-token verification records")
         from ignition.preparation.scratch import bind_scratch
 
+        self.beta_dtype = torch.bfloat16 if round_beta else torch.float32
         prepared = bind_scratch(dict(queries=((sequences, key_heads, width, 128), torch.float32),
-            beta=((sequences, value_heads, width), torch.bfloat16)), device=state.device,
+            beta=((sequences, value_heads, width), self.beta_dtype)), device=state.device,
             workspace=buffers) if precomputed else {}
         queries, beta = (prepared["queries"], prepared["beta"]) if precomputed else (state, state)
         self.prepare_args = None
@@ -320,7 +331,8 @@ class PreparedRecoveredRecurrence:
                                  a.stride(0), b.stride(0), metadata.state_indices.stride(0))
             self.prepare_options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads,
                                     "SCALE": 1.0 / math.sqrt(128), "WINDOW": width, "RECORD_WIDTH": record_width,
-                                    "GROUP": triton.next_power_of_2(value_heads // key_heads)}
+                                    "GROUP": triton.next_power_of_2(value_heads // key_heads),
+                                    "BETA_BF16": bool(round_beta)}
             self.prepare_grid = (width, sequences * key_heads, 1)
             if convolution is not None:
                 projected, weight, history = (convolution[name] for name in ("x", "conv_weight", "conv_state"))
@@ -353,7 +365,9 @@ class PreparedRecoveredRecurrence:
                      b.stride(0), state.stride(0), metadata.state_indices.stride(0))
         verify_rows = 8 if precomputed or sequences * value_heads >= 192 else 4
         self.options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
-                        "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows, "IN_PLACE": records is None, "PRECOMPUTED": precomputed}
+                        "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows,
+                        "IN_PLACE": records is None, "PRECOMPUTED": precomputed,
+                        "BETA_BF16": bool(round_beta)}
         self.grid = (128 // verify_rows, sequences * value_heads, 1)
         self.compiled = warmup_triton(_verify.fn, self.args, self.grid, num_warps=_CONFIG.num_warps,
                                       num_stages=_CONFIG.num_stages, **self.options)
@@ -405,7 +419,7 @@ class PreparedRecoveredRecurrence:
             queries, beta = (state, state)
             if self.recovery_shapes is not None:
                 queries = torch.empty(self.recovery_shapes[0], dtype=torch.float32, device=state.device)
-                beta = torch.empty(self.recovery_shapes[1], dtype=torch.bfloat16, device=state.device)
+                beta = torch.empty(self.recovery_shapes[1], dtype=self.beta_dtype, device=state.device)
                 prepare_args = (mixed_qkv, a, b, A_log, dt_bias, starts, slots, num_seqs,
                                 queries, keys, decay, beta, mixed_qkv.stride(0), a.stride(0),
                                 b.stride(0), self.state_strides[1])

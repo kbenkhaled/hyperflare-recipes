@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
@@ -18,9 +18,164 @@ from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.fixtures import bf16_gemv as bf16_fixtures
 from hyperflare_recipes.fixtures import blockscaled_gemm as gemm_fixtures
 from hyperflare_recipes.fixtures.projection import input_factory
+from ignition.preparation.breeze import BreezeBuffers, breeze_op_key
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena, prime_owners, scratch_storage
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+
+
+def _record_breeze_tensors(tensors: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    for tensor in tensors:
+        record_numeric_tensor(tensor)
+    return tensors
+
+
+@weight_container(("tensors",))
+@dataclass(frozen=True, eq=False)
+class BreezeLinearWeight:
+    """One prepared Breeze linear weight owning its stored device tensors."""
+
+    linear: object
+    tensors: tuple[torch.Tensor, ...]
+    out_features: int
+    in_features: int
+    has_bias: bool = False
+
+    @property
+    def device(self) -> torch.device:
+        return self.linear.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.linear.out_dtype
+
+
+def prepare_bf16_linear(
+    weight: torch.Tensor,
+    *,
+    max_rows: int,
+    bias: torch.Tensor | None = None,
+) -> BreezeLinearWeight:
+    from breeze import linear
+
+    prepared = linear.prepare(linear.Bf16(weight=weight, bias=bias), max_rows=max_rows)
+    return BreezeLinearWeight(
+        linear=prepared,
+        tensors=_record_breeze_tensors(tuple(prepared.stored.tensors())),
+        out_features=int(weight.shape[0]),
+        in_features=int(weight.shape[1]),
+        has_bias=bias is not None,
+    )
+
+
+def prepare_mxfp8_linear(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    max_rows: int,
+    bias: torch.Tensor | None = None,
+    in_place: bool = True,
+) -> BreezeLinearWeight:
+    from breeze import linear
+
+    prepared = linear.prepare(
+        linear.Mxfp8(weight=weight, scale=scale, in_place=in_place, bias=bias),
+        max_rows=max_rows,
+    )
+    return BreezeLinearWeight(
+        linear=prepared,
+        tensors=_record_breeze_tensors(tuple(prepared.stored.tensors())),
+        out_features=int(weight.shape[0]),
+        in_features=int(weight.shape[1]),
+        has_bias=bias is not None,
+    )
+
+
+def prepare_nvfp4_linear(
+    packed: torch.Tensor,
+    block_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    *,
+    max_rows: int,
+    input_scale: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    in_place: bool = True,
+    dtype: torch.dtype = torch.bfloat16,
+) -> BreezeLinearWeight:
+    from breeze import linear
+
+    prepared = linear.prepare(
+        linear.Nvfp4(
+            packed=packed,
+            block_scale=block_scale,
+            global_scale=global_scale,
+            input_scale=input_scale,
+            in_place=in_place,
+            dtype=dtype,
+            bias=bias,
+        ),
+        max_rows=max_rows,
+    )
+    return BreezeLinearWeight(
+        linear=prepared,
+        tensors=_record_breeze_tensors(tuple(prepared.stored.tensors())),
+        out_features=int(packed.shape[0]),
+        in_features=int(packed.shape[1]) * 2,
+        has_bias=bias is not None,
+    )
+
+
+class _BreezeLinearBinding:
+    """Shared Breeze linear binding used by UnquantizedProjection and QuantizedProjection."""
+
+    def __init__(self, source, weight, *, session, breeze, bias=None, max_rows=None):
+        from breeze import linear
+
+        self.rows = source.numel() // source.shape[-1]
+        target_rows = self.rows if max_rows is None else max(self.rows, int(max_rows))
+        if isinstance(weight, BreezeLinearWeight):
+            self.weight_owner = weight
+            self.prepared = weight.linear
+            if self.rows > self.prepared.problem.max_rows:
+                raise ValueError(
+                    f"projection rows {self.rows} exceed prepared Breeze max_rows {self.prepared.problem.max_rows}"
+                )
+            self.post_bias = None if weight.has_bias else bias
+        else:
+            record_numeric_tensor(weight)
+            if bias is not None:
+                record_numeric_tensor(bias)
+            bias_key = 0 if bias is None else bias.data_ptr()
+            cache_key = ("linear.bf16", weight.data_ptr(), tuple(weight.shape), bias_key)
+            owner = breeze.get_or_prepare_rows(
+                cache_key,
+                target_rows,
+                lambda prepared_max: prepare_bf16_linear(weight, max_rows=prepared_max, bias=bias),
+                keep=(weight,) if bias is None else (weight, bias),
+            )
+            self.weight_owner = owner
+            self.prepared = owner.linear
+            self.post_bias = None
+        if self.post_bias is not None:
+            record_numeric_tensor(self.post_bias)
+        self.key = breeze_op_key(self.prepared)
+        declare(session, (linear.tune_entry(self.prepared, (self.rows,)),))
+        self._buffers = BreezeBuffers(
+            breeze,
+            session,
+            lambda w=self.prepared, r=self.rows: (
+                (s := linear.sizes(w, rows=r)).workspace,
+                s.state,
+            ),
+        )
+
+    def run(self, source: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        workspace, state = self._buffers.get()
+        torch.ops.breeze.linear(source, self.key, output, workspace, state)
+        if self.post_bias is not None:
+            output.add_(self.post_bias)
+        return output
 
 
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
@@ -172,12 +327,21 @@ class UnquantizedProjection:
         session: PreparationSession,
         name: str,
         bias: torch.Tensor | None = None,
+        max_rows: int | None = None,
     ) -> None:
         if any(t.dtype not in (torch.bfloat16, torch.float32) for t in (source, weight, output)):
             raise TypeError("unquantized projections require BF16 or FP32 operands")
         for tensor in (weight, bias):
             if tensor is not None:
                 record_numeric_tensor(tensor)
+        breeze = getattr(session, "breeze", None)
+        if breeze is not None:
+            self.output = output
+            self.dense = False
+            self._breeze = _BreezeLinearBinding(source, weight, session=session, breeze=breeze,
+                                                bias=bias, max_rows=max_rows)
+            return
+        self._breeze = None
         # FlashInfer's GEMMs read and write contiguous rows; column slices of wider rows keep b12x's GEMV.
         rows = source.numel() // source.shape[-1]
         self.dense = (sm103_projection.is_sm103(source.device) and bias is None
@@ -233,6 +397,10 @@ class UnquantizedProjection:
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        if self._breeze is not None:
+            if weight is not None:
+                raise ValueError("Breeze projections do not accept runtime weight overrides")
+            return self._breeze.run(source, output)
         rhs = self.weight if weight is None else weight
         if self.dense:
             sm103_projection.bf16_out(source, rhs, output, self.plan.handle)
@@ -261,6 +429,20 @@ class QuantizedProjection:
         examples=None,
         example_role=None,
     ) -> None:
+        breeze = getattr(session, "breeze", None)
+        if isinstance(weight, BreezeLinearWeight) or breeze is not None:
+            if breeze is None:
+                raise RuntimeError("BreezeLinearWeight requires a Breeze preparation session")
+            if not isinstance(weight, BreezeLinearWeight):
+                raise TypeError(
+                    f"Breeze QuantizedProjection requires BreezeLinearWeight (got {type(weight).__name__})"
+                )
+            self.weight = weight
+            self.output = output
+            self.bias = bias
+            self._breeze = _BreezeLinearBinding(source, weight, session=session, breeze=breeze, bias=bias)
+            return
+        self._breeze = None
         from b12x.gemm.blockscaled._a16 import NVFP4LinearWeight, _overlap, _weight_parts
         from b12x.gemm.blockscaled._linear import MXFP8LinearWeight, _validate_bias
 
@@ -463,6 +645,11 @@ class QuantizedProjection:
         call. Projection-owned quantization allocates and fills its own bases.
         """
         self._release_weight = bool(release_weight)
+        if self._breeze is not None:
+            if self.output is not None:
+                self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+                self.output = None
+            return self
         if self.output is not None:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.output = None
@@ -483,6 +670,16 @@ class QuantizedProjection:
             self.parts = None
 
     def __call__(self, source: torch.Tensor, *, encoded_bases=None, weight=None) -> torch.Tensor:
+        if self._breeze is not None:
+            if encoded_bases is not None:
+                raise ValueError("Breeze quantized projections do not accept preencoded activation bases")
+            if weight is not None:
+                raise ValueError("Breeze quantized projections do not accept runtime weight overrides")
+            output = self.output
+            if output is None:
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            return self._breeze.run(source, output)
         output, workspace = self.output, self.workspace
         if output is None:
             if self.workspace_nbytes is None:

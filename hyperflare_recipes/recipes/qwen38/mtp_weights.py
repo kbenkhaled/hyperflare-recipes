@@ -20,7 +20,7 @@ from .checkpoint_schema import require_transformers_version
 from ignition.preparation.persistent import persistent_cat, allocated_tensor_bytes
 
 from .moe import QwenMoeWeights, SharedExpertWeights
-from .hyperconnection import packed_down_projection, hyperconnection_extents
+from .hyperconnection import packed_down_projection, prepare_breeze_mix, hyperconnection_extents
 from .weights import QwenWeightLoader, _expert_ids, _expert_scale_vectors
 from ignition.preparation.rebuild_manifest import weight_container
 
@@ -70,7 +70,8 @@ class MTPWeightLoader(QwenWeightLoader):
         return self.load_fp4_experts(tuple(f"{prefix}.{expert}" for expert in ids),
             hidden_size=2560, intermediate_size=640, format=fmt, activation_mode=mode,
             intermediate_range=self.shard.partition(640, alignment=32 if fmt == "mxfp4" else 16),
-            scale_vectors=_expert_scale_vectors(self._sources, 0, ids, prefix=prefix) if mode == "a4" else None)
+            scale_vectors=_expert_scale_vectors(self._sources, 0, ids, prefix=prefix) if mode == "a4" else None,
+            top_k=10, world_size=self.shard.world_size)
 
     def load_shared(self):
         prefix = "mtp.layers.0.mlp"
@@ -129,7 +130,7 @@ class MTPWeights:
     @classmethod
     def load(cls, manifest: CheckpointManifest, device, *, embedding_weight, lm_head_weight, progress=None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
-             shard_hyperconnections: bool = False):
+             shard_hyperconnections: bool = False, max_rows: int = 4096, draft_max_rows: int = 64):
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("MTP weights require a CUDA device")
@@ -142,7 +143,8 @@ class MTPWeights:
         stored = sum(t.nbytes for t in manifest.tensors.values() if t.component == "mtp")
         module = create_mtp_modules(manifest)
         before = allocated_tensor_bytes(device)
-        with MTPWeightLoader(manifest, device, progress=progress, progress_label="Load MTP weights", shard=shard) as loader:
+        with MTPWeightLoader(manifest, device, progress=progress, progress_label="Load MTP weights",
+                             shard=shard, max_rows=max_rows) as loader:
             names = tuple(name for name, _ in module.named_parameters())
             kv = tuple(head * 256 for head in shard.replicated_partition(2))
             extents = {
@@ -155,9 +157,10 @@ class MTPWeights:
                 extents.update({f"{prefix}.{name}": extent
                                 for name, extent in hyperconnection_extents(shard, shard_hyperconnections).items()})
             temporary_names = {f"layers.0.self_attn.{name}.weight" for name in ("q_proj", "k_proj", "v_proj")}
-            temporary_names.update(f"layers.0.{mixer}.{name}.weight"
-                for mixer in ("attn_hyper_connection", "mlp_hyper_connection")
-                for name in ("input_mix_weight_down", "block_inject_weight"))
+            if not loader.uses_breeze:
+                temporary_names.update(f"layers.0.{mixer}.{name}.weight"
+                    for mixer in ("attn_hyper_connection", "mlp_hyper_connection")
+                    for name in ("input_mix_weight_down", "block_inject_weight"))
             for temporary in (False, True):
                 selected = tuple(name for name in names if (name in temporary_names) == temporary)
                 if not selected:
@@ -168,8 +171,16 @@ class MTPWeights:
                     parent, _, attribute = name.rpartition(".")
                     setattr(module.get_submodule(parent), attribute, torch.nn.Parameter(value, requires_grad=False))
                 del values
-            for mixer in (module.layers[0].attn_hyper_connection, module.layers[0].mlp_hyper_connection):
-                packed_down_projection(mixer)
+            if loader.uses_breeze:
+                for mixer in (
+                    module.layers[0].attn_hyper_connection,
+                    module.layers[0].mlp_hyper_connection,
+                    module.hyper_connection_mixer,
+                ):
+                    prepare_breeze_mix(mixer, max_rows=max_rows)
+            else:
+                for mixer in (module.layers[0].attn_hyper_connection, module.layers[0].mlp_hyper_connection):
+                    packed_down_projection(mixer)
             shared = loader.load_shared()
             moe = QwenMoeWeights(loader.load_tensor("mtp.layers.0.mlp.gate.weight"),
                                 loader.load_experts(), shared)
@@ -183,7 +194,7 @@ class MTPWeights:
                      for name in ("o_proj", "indexer.index_qk_proj")}}
         # Drafts read the vocabulary through an NVFP4 copy of the BF16 head: a proposal
         # distribution only has to be the q that generated it; verification keeps BF16.
-        draft_head = nvfp4_draft_head(lm_head_weight)
+        draft_head = nvfp4_draft_head(lm_head_weight, max_rows=draft_max_rows)
         torch.cuda.synchronize(device)
         return cls(module, attention, moe, embedding_weight, lm_head_weight,
                    stored, allocated_tensor_bytes(device) - before, shard, draft_head)

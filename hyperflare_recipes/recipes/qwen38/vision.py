@@ -83,7 +83,8 @@ class VisionWeights:
             quantized = (path.endswith(".weight") and not path.startswith("patch_embed.")
                          and path.split(".")[-2] in ("qkv", "proj", "linear_fc1", "linear_fc2"))
             if quantized:
-                projections[projection] = loader.load_linear(f"model.visual.{projection}")
+                vision_rows = 4096 if path.startswith("merger.") else 16384
+                projections[projection] = loader.load_linear(f"model.visual.{projection}", max_rows=vision_rows)
             else:
                 paths.append(path)
         parameters = dict(zip(paths, loader.load_tensors(tuple(f"model.visual.{path}" for path in paths)), strict=True))
@@ -172,7 +173,7 @@ class _Attention(torch.nn.Module):
             self.attention = PreparedVarlenAttention(
                 scratch.query, scratch.key, scratch.value, metadata.cu_seqlens,
                 scratch.attention.view_as(scratch.query), session=session, workspace=attention_workspace,
-                name=name, math_mode=attention_math_mode)
+                name=name, math_mode=attention_math_mode, max_rows=max(scratch.query.shape[0], 16384))
 
     def forward(self, hidden_states, cu_seqlens, position_embeddings=None, **kwargs):
         projected = self.qkv(hidden_states).view(-1, 3, 16, 72)

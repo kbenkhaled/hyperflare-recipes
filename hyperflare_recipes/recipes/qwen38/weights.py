@@ -127,8 +127,8 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
-    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False, max_rows=4096, **kwargs):
+        super().__init__(*args, max_rows=max_rows, **kwargs)
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
 
@@ -190,11 +190,12 @@ class QwenWeightLoader(DirectWeightLoader):
                 tuple(f"{prefix}.{expert}" for expert in ids), hidden_size=2560, intermediate_size=640,
                 format=fmt, activation_mode=mode, intermediate_range=self.shard.partition(640, alignment=32 if fmt == "mxfp4" else 16),
                 scale_vectors=_expert_scale_vectors(self._sources, layer, ids) if mode == "a4" or self.force_moe_decode_a16 else None,
-                **activation_options)
+                top_k=10, world_size=self.shard.world_size, **activation_options)
         return self.load_nvfp4_experts(
             tuple(f"{TEXT_PREFIX}.layers.{layer}.mlp.experts.{expert}" for expert in ids),
             hidden_size=2560, intermediate_size=640,
             intermediate_range=self.shard.partition(640, alignment=16),
             scale_vectors=_expert_scale_vectors(self._sources, layer, ids),
-            scale_scratch=scale_scratch, activation_mode=mode, **activation_options,
+            scale_scratch=scale_scratch, activation_mode=mode, top_k=10,
+            world_size=self.shard.world_size, **activation_options,
         )

@@ -89,6 +89,31 @@ class PreparedMTPFeedback:
 
     def __init__(self, module, token_embedding, target_hidden, output, workspace, *, session, name):
         self.eps = module.config.rms_norm_eps
+        breeze = getattr(session, "breeze", None)
+        self._breeze = breeze is not None
+        if self._breeze:
+            from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+
+            tokens = int(target_hidden.shape[0])
+            max_tokens = max(tokens, breeze.default_max_rows)
+            self.tokens = tokens
+            self.token_norm = PreparedRMSNorm(
+                token_embedding, module.pre_fc_norm_embedding.weight.detach(), token_embedding,
+                eps=self.eps, session=session, name=f"{name}.token_norm", zero_centered=True, rows=tokens,
+            )
+            self.state_norm = PreparedRMSNorm(
+                target_hidden, module.pre_fc_norm_hidden.weight.detach(), target_hidden,
+                eps=self.eps, session=session, name=f"{name}.state_norm", zero_centered=True, rows=tokens,
+            )
+            self.fc_embedding = UnquantizedProjection(
+                token_embedding, module.fc_embedding.weight.detach(), token_embedding,
+                session=session, name=f"{name}.fc_embedding", max_rows=max_tokens,
+            )
+            self.fc_hidden = UnquantizedProjection(
+                target_hidden.view(tokens * 4, 2560), module.fc_hidden.weight.detach(), output.view(tokens * 4, 2560),
+                session=session, name=f"{name}.fc_hidden", max_rows=max_tokens * 4,
+            )
+            return
         self.kwargs = {
             "token_embedding": token_embedding,
             "multi_state": target_hidden.view(-1, 4, 2560),
@@ -124,6 +149,12 @@ class PreparedMTPFeedback:
         register_finalizer(session, finalize, workspace=workspace)
 
     def functional(self, *, session):
+        if self._breeze:
+            self.token_norm.functional(session=session)
+            self.state_norm.functional(session=session)
+            self.fc_embedding.functional(session=session)
+            self.fc_hidden.functional(session=session)
+            return self
         register_finalizer(session, self._finalize_functional)
         return self
 
@@ -135,6 +166,11 @@ class PreparedMTPFeedback:
         self.binding = self.kwargs = self.scratch = None
 
     def __call__(self, token_embedding, target_hidden):
+        if self._breeze:
+            tokens = self.tokens
+            tok_path = self.fc_embedding(self.token_norm(token_embedding)).view(tokens, 1, 2560)
+            state_path = self.fc_hidden(self.state_norm(target_hidden).view(tokens * 4, 2560)).view(tokens, 4, 2560)
+            return (state_path + tok_path).flatten(1)
         from b12x.sequence.mtp_feedback._kernels import run_mtp_feedback
 
         output = torch.empty(self.output_layout[0], dtype=self.output_layout[1], device=token_embedding.device)

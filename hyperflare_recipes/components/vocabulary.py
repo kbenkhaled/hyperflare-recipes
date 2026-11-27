@@ -118,23 +118,23 @@ _E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
 @torch.no_grad()
-def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
+def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024, max_rows: int = 64):
     """Quantize a BF16 [vocab, hidden] head or vocabulary shard to NVFP4 for draft proposals.
 
     E4M3 scales cover 16 values and one amax-derived FP32 gain covers the shard. A
     proposal distribution only has to be the q that generated it, so verification
     keeps the BF16 head and stays exact.
     """
-    from b12x._lib.intrinsics.reference import swizzle_block_scale
-    from b12x.gemm.blockscaled import pack_weight
+    from ignition.planning import uses_breeze
 
+    breeze = uses_breeze(weight.device)
     rows, columns = weight.shape
     # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
     if weight.dtype != torch.bfloat16 or columns % 128 or rows % 64 or not weight.is_contiguous():
         raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
     global_scale = (6.0 * 448.0) / weight.abs().amax().float().clamp_min(1e-8)
     values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=weight.device)
-    scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=weight.device)
+    scales = (persistent_empty if breeze else torch.empty)((rows, columns // 16), dtype=torch.float8_e4m3fn, device=weight.device)
     bounds = torch.tensor(_E2M1_BOUNDS, device=weight.device)
     for start in range(0, rows, rows_per_chunk):
         block = weight[start:start + rows_per_chunk].float().view(-1, columns // 16, 16)
@@ -147,6 +147,13 @@ def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
         scales[start:start + rows_per_chunk] = scale.view(-1, columns // 16)
     gain = persistent_empty((1,), dtype=torch.float32, device=weight.device)
     gain.copy_((1.0 / global_scale).reshape(1).float())
+    if breeze:
+        from .linear import prepare_nvfp4_linear
+
+        return prepare_nvfp4_linear(values, scales, gain, max_rows=max_rows, in_place=True, dtype=torch.bfloat16)
+    from b12x._lib.intrinsics.reference import swizzle_block_scale
+    from b12x.gemm.blockscaled import pack_weight
+
     return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
                        global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
 

@@ -351,7 +351,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         transient.enter_context(core_storage.transient())
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
-        force_moe_decode_a16=config.force_moe_decode_a16)
+        force_moe_decode_a16=config.force_moe_decode_a16, max_rows=config.token_capacity)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -366,7 +366,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         mtp_weights = MTPWeights.load(manifest, device,
             embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
             lm_head_weight=weights.tree.lm_head.weight, progress=progress, shard=shard,
-            shard_hyperconnections=config.shard_hyperconnections)
+            shard_hyperconnections=config.shard_hyperconnections,
+            max_rows=config.token_capacity, draft_max_rows=config.request_capacity)
     if has_dflash:
         from .draft_config import load as load_draft_config
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
@@ -469,11 +470,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
+    use_breeze = session.breeze is not None
+    if use_breeze:
+        session.breeze.default_max_rows = config.token_capacity
     graphs = {}
     try:
         with phase(progress, "Allocate model state"):
             speculative_tokens = 7 if config.mtp else 0
-            layout = HybridStateLayout.build(speculative_tokens=speculative_tokens, world_size=shard.world_size, draft_config=draft_config)
+            layout = HybridStateLayout.build(speculative_tokens=speculative_tokens, world_size=shard.world_size,
+                draft_config=draft_config, breeze_ring=use_breeze)
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             slots = config.request_capacity
             # Verification commits into each request's live row, so a request holds one row.
@@ -481,7 +486,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             state = HybridStatePool.allocate(state_rows + 1, device,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
-                draft_config=draft_config)
+                draft_config=draft_config, breeze_ring=use_breeze)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
                 storage=state.backing, restore=state.reset_for_preparation,
@@ -496,7 +501,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device)
             rotary = RotaryTables.allocate(text_config, config.context, device)
-            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, 2 // shard.world_size))
+            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens,
+                         kv_heads=max(1, 2 // shard.world_size), breeze=use_breeze)
                      for index in (*range(3, 48, 4), *((48,) if has_mtp else ()))}
             page_bytes = sum(sum(getattr(value, name).nbytes for name in
                 ("main_k_cache", "main_v_cache", "compressed_k_cache")) for value in cache.values())

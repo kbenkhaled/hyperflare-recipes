@@ -1,7 +1,7 @@
 # Working on Hyperflare Recipes
 
 Hyperflare Recipes (`local-inference-lab/hyperflare-recipes`) holds the official
-model recipes, reusable PyTorch and b12x model components, operator-tuning
+model recipes, reusable PyTorch, b12x, and Breeze model components, operator-tuning
 fixtures, numerical reference implementations, qualification drivers, and model
 test suites for [Flare](https://github.com/NVIDIA/hyperflare-inference)
 (publicly named Hyperflare).
@@ -12,7 +12,7 @@ serving runtime (`helios/`), the `flare` and `flare-cli` serving binaries, the
 preparation library and CLI runner (`ignition/`), including the 12 Helios-ABI
 interface modules in `ignition/components/`. This repository depends on
 `ignition[prepare]` from `NVIDIA/hyperflare-inference`, houses the model recipes
-in `hyperflare_recipes/recipes/`, reusable b12x/Triton model components in
+in `hyperflare_recipes/recipes/`, reusable b12x/Breeze/Triton model components in
 `hyperflare_recipes/components/`, operator-tuning fixtures in
 `hyperflare_recipes/fixtures/`, numerical references in
 `hyperflare_recipes/reference/`, and exposes the `ignition` CLI entrypoint in
@@ -148,8 +148,9 @@ guessing.
 
 ## Contribution scope and rejection criteria
 
-Hyperflare Recipes prepares supported model checkpoints on NVIDIA SM103/SM120/SM121
-GPUs through FlashInfer/b12x and prepared CUDA graphs for serving by Helios in
+Hyperflare Recipes prepares supported model checkpoints on NVIDIA
+SM103/SM110/SM120/SM121 GPUs through FlashInfer/b12x (SM103/SM120/SM121),
+Breeze (SM110), and prepared CUDA graphs for serving by Helios in
 `NVIDIA/hyperflare-inference`. Single-host execution and cross-node tensor
 parallelism (`ignition export --ranks` on rank zero and `ignition join` on peer
 hosts) are both in scope.
@@ -307,13 +308,13 @@ violating them. Resolve architectural boundary issues before committing.
 
 ## Operators and hardware
 
-- Flare and Hyperflare Recipes are fully coupled to FlashInfer/b12x by design.
-  There are no backend or device abstractions. Use FlashInfer/b12x and NVIDIA
-  CUDA interfaces directly; do not introduce interchangeable kernel backends or
-  device portability layers.
-- Prefer proven b12x operators and FlashInfer sampling over duplicate kernels.
-  Inspect their supported preparation, tuning, and workspace interfaces before
-  introducing custom implementations.
+- Flare and Hyperflare Recipes are directly coupled to FlashInfer/b12x on
+  SM103/SM120/SM121 and to Breeze on SM110 by design. There are
+  no interchangeable kernel backends or device portability layers. Use those
+  libraries and NVIDIA CUDA interfaces directly.
+- Prefer proven b12x/Breeze operators and FlashInfer sampling over duplicate
+  kernels. Inspect their supported preparation, tuning, and workspace interfaces
+  before introducing custom implementations.
 
 ## Python prepares; Helios serves
 

@@ -633,9 +633,11 @@ class DirectWeightLoader:
         *, prefixes: Sequence[str] | None = None,
         progress=None,
         progress_label: str = "Load weights",
+        max_rows: int = 4096,
     ):
         self.manifest = manifest
         self.device = device
+        self.max_rows = int(max_rows)
         self.prefixes = None if prefixes is None else tuple(prefixes)
         if self.prefixes is not None and not self.prefixes:
             raise ValueError("prefixes must be nonempty when supplied")
@@ -647,14 +649,25 @@ class DirectWeightLoader:
         self._stack = None
 
     @cached_property
+    def uses_breeze(self) -> bool:
+        """Lazily detect Breeze capability without querying CUDA during CPU-only construction."""
+        from ignition.planning import uses_breeze
+
+        return uses_breeze(self.device)
+
+    @cached_property
     def quantization(self):
         return quantized_layers(json.loads((self.manifest.metadata_path / "config.json").read_text()))
 
-    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False, max_rows=None):
         """Load one projection using its checkpoint quantization declaration."""
         self._require_open()
-        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns,
-                                      **({"temporary": True} if temporary else {}))
+        extra = {}
+        if temporary:
+            extra["temporary"] = True
+        if max_rows is not None:
+            extra["max_rows"] = max_rows
+        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns, **extra)
 
     def linear_format(self, prefix):
         """Require quantization metadata for packed weights and plain storage otherwise."""
@@ -713,11 +726,10 @@ class DirectWeightLoader:
             values.append(float(scalar.item()))
         return algorithm, tuple(values)
 
-    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False):
+    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False, max_rows=None):
         import torch
-        from b12x._lib.intrinsics.reference import swizzle_block_scale
-        from b12x.gemm.blockscaled import pack_weight
         from ignition.preparation import provenance
+        from .linear import prepare_nvfp4_linear
 
         calibration = self._nvfp4_calibration(prefixes[0])
         if any(self._nvfp4_calibration(prefix) != calibration for prefix in prefixes[1:]):
@@ -740,13 +752,14 @@ class DirectWeightLoader:
         logical_k = parts[0][0].shape[1] * 2
         if any(part.shape[1] * 2 != logical_k for part, _ in parts):
             raise ValueError("packed projections must share input width")
-        stored_k = (logical_k + 127) // 128 * 128
+        breeze = self.uses_breeze
+        stored_k = logical_k if breeze else (logical_k + 127) // 128 * 128
         total_rows = sum(part.shape[0] for part, _ in parts)
         empty = torch.empty if temporary else persistent_empty
         zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty
         values = zeros((total_rows, stored_k // 2), dtype=torch.uint8, device=self.device)
-        scales = torch.zeros((total_rows, stored_k // 16), dtype=torch.float8_e4m3fn, device=self.device)
+        scales = (zeros if breeze else torch.zeros)((total_rows, stored_k // 16), dtype=torch.float8_e4m3fn, device=self.device)
         offset = 0
         for source, scale in parts:
             end = offset + source.shape[0]
@@ -754,17 +767,44 @@ class DirectWeightLoader:
             self._copy(scales[offset:end, :logical_k // 16], scale)
             offset = end
         scalar = self._sources[f"{prefixes[0]}.weight_scale_2"]
-        gain = empty(scalar.shape, dtype=torch.float32, device=self.device)
-        self._copy(gain, scalar)
+        gain = empty((1,) if breeze else scalar.shape, dtype=torch.float32, device=self.device)
+        self._copy(gain.view(scalar.shape), scalar)
         activation_scale = None
         if calibration[0] == "NVFP4":
             activation = self._sources[f"{prefixes[0]}.input_scale"]
-            reciprocal = activation.reciprocal()
-            if not bool(torch.isfinite(reciprocal).all()):
-                raise ValueError(f"{prefixes[0]}.input_scale reciprocal must remain finite")
-            activation_scale = empty(activation.shape, dtype=activation.dtype, device=self.device)
-            self._copy(activation_scale, reciprocal)
+            if breeze:
+                if not bool(torch.isfinite(activation).all() & (activation > 0).all()):
+                    raise ValueError(f"{prefixes[0]}.input_scale must be finite and positive")
+                activation_scale = empty((1,), dtype=torch.float32, device=self.device)
+                self._copy(activation_scale.view(activation.shape), activation)
+            else:
+                reciprocal = activation.reciprocal()
+                if not bool(torch.isfinite(reciprocal).all()):
+                    raise ValueError(f"{prefixes[0]}.input_scale reciprocal must remain finite")
+                activation_scale = empty(activation.shape, dtype=activation.dtype, device=self.device)
+                self._copy(activation_scale, reciprocal)
         self._session.flush()
+        if breeze:
+            from ignition.preparation.persistent import active_core_storage
+
+            provenance.record_sources(values, sources, packing="nvfp4", statistics_domain="tensor",
+                concatenation_axis=0 if len(sources) > 1 else None,
+                packing_parameters=dict(format="nvfp4", group_size=16))
+            in_place = total_rows % 128 == 0 and logical_k % 64 == 0
+            if not in_place and not temporary and activation_scale is not None and active_core_storage() is not None:
+                raise ValueError(
+                    f"Breeze W4A4 NVFP4 export requires 128-aligned rows and 64-aligned columns "
+                    f"(got {total_rows}x{logical_k})"
+                )
+            return prepare_nvfp4_linear(
+                values, scales, gain,
+                input_scale=activation_scale,
+                max_rows=self.max_rows if max_rows is None else max_rows,
+                in_place=in_place,
+                dtype=torch.bfloat16,
+            )
+        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from b12x.gemm.blockscaled import pack_weight
         weight = pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="nvfp4",
                              global_scale=gain, global_scale_kind="multiplier",
                              activation_global_scale=activation_scale, allocate=allocate)
@@ -1012,7 +1052,7 @@ class DirectWeightLoader:
             packing=str(target.dtype).removeprefix("torch."))
         return target
 
-    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale", temporary=False):
+    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale", temporary=False, max_rows=None):
         """Pack compatible projection rows without changing their quantization."""
         self._require_open()
         prefixes = tuple(prefixes)
@@ -1023,7 +1063,7 @@ class DirectWeightLoader:
             raise ValueError("fused projections must use the same quantization format")
         fmt = formats[0]
         import torch
-        from b12x.gemm.blockscaled import pack_weight
+        from .linear import prepare_mxfp8_linear
         empty = torch.empty if temporary else persistent_empty
         zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty
@@ -1079,7 +1119,8 @@ class DirectWeightLoader:
             return self._load_tensor_fp8_group(prefixes, row_ranges=tuple(row_ranges), columns=column_range,
                                                temporary=temporary)
         if fmt == "nvfp4":
-            return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range, temporary=temporary)
+            return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range,
+                                          temporary=temporary, max_rows=max_rows)
         if fmt in ("iq2_xxs", "q8_0"):
             from b12x._lib.quant.block_codec import block_codec
 
@@ -1103,6 +1144,8 @@ class DirectWeightLoader:
                 self._copy(values[offset:offset + source.shape[0]], source)
                 offset += source.shape[0]
             self._session.flush()
+            from b12x.gemm.blockscaled import pack_weight
+
             return pack_weight(values, recipe=fmt, allocate=allocate)
         fp4 = fmt == "mxfp4"
         pack = 2 if fp4 else 1
@@ -1127,6 +1170,21 @@ class DirectWeightLoader:
             raise ValueError("packed projections must share input width")
         rows = sum(weight.shape[0] for weight in weights)
         stored_columns = (columns + 255) // 256 * 256 if fp4 else columns
+        if self.uses_breeze and not fp4:
+            values = zeros((rows, stored_columns), dtype=dtype, device=self.device)
+            scales = empty((rows, stored_columns // 32), dtype=torch.uint8, device=self.device).fill_(127)
+            offset = 0
+            for weight, scale in zip(weights, block_scales, strict=True):
+                end = offset + weight.shape[0]
+                self._copy(values[offset:end, :columns], weight)
+                self._copy(scales[offset:end, :columns // 32], scale)
+                offset = end
+            self._session.flush()
+            return prepare_mxfp8_linear(
+                values, scales, max_rows=self.max_rows if max_rows is None else max_rows,
+                in_place=(rows % 128 == 0 and stored_columns % 128 == 0),
+            )
+        from b12x.gemm.blockscaled import pack_weight
         values = (torch.zeros if not fp4 and stored_columns % 128 else zeros)(
             (rows, stored_columns // pack), dtype=dtype, device=self.device)
         scales = (torch.empty if fp4 or stored_columns % 128 else empty)(
@@ -1361,6 +1419,148 @@ class DirectWeightLoader:
             raise ValueError("EXL3 preparation did not retain its Trellis scale tables")
         return prepared, representation.value.trellis
 
+    def _load_breeze_nvfp4_experts(
+        self, prefixes, *, hidden_size, intermediate_size, csf: bool, activation_mode: str,
+        scale_vectors=None, top_k: int | None, renormalize: bool = True, shared_add: bool = True, world_size: int = 1,
+    ):
+        """Load routed NVFP4 or NVFP4-CSF experts directly into Breeze without scale expansion."""
+        import torch
+        from .moe import prepare_breeze_nvfp4_csf_experts, prepare_breeze_nvfp4_experts
+
+        if world_size != 1:
+            raise ValueError("Breeze experts require single-GPU (TP1) execution")
+        if top_k is None or top_k <= 0:
+            raise ValueError("Breeze experts require a positive top_k count")
+        if csf:
+            if activation_mode != "a4":
+                raise ValueError(f"Breeze CSF routed experts require activation_mode 'a4' (got {activation_mode!r})")
+        elif activation_mode not in ("a4", "a16"):
+            raise ValueError(f"Breeze routed experts require activation_mode 'a4' or 'a16' (got {activation_mode!r})")
+        prefixes = tuple(prefixes)
+        count = len(prefixes)
+        if count == 0:
+            raise ValueError("Breeze experts require nonempty prefixes")
+        device = self.device
+        hidden = int(hidden_size)
+        inter = int(intermediate_size)
+        has_input = activation_mode == "a4"
+        if (csf or has_input) and scale_vectors is None:
+            raise ValueError("NVFP4 A4 experts require weight and activation scale vectors")
+        if scale_vectors is not None:
+            if len(scale_vectors) != 4 or any(
+                scale.device.type != "cpu" or scale.dtype != torch.float32 or scale.shape != (count,)
+                or not bool((torch.isfinite(scale) & (scale > 0)).all()) for scale in scale_vectors
+            ):
+                raise ValueError("expert scales require four positive finite CPU float32 vectors")
+            gs_w13 = scale_vectors[0][:, None].expand(count, 2).contiguous()
+            gs_w2 = scale_vectors[1].contiguous()
+            if has_input:
+                is_w13 = scale_vectors[2].reciprocal()[:, None].expand(count, 2).contiguous()
+                is_w2 = scale_vectors[3].reciprocal().contiguous()
+                if not bool((torch.isfinite(is_w13) & (is_w13 > 0)).all()
+                            and (torch.isfinite(is_w2) & (is_w2 > 0)).all()):
+                    raise ValueError("Breeze expert input scales must remain finite and positive")
+            else:
+                is_w13 = is_w2 = None
+        else:
+            gs_w13 = torch.empty((count, 2), dtype=torch.float32)
+            gs_w2 = torch.empty((count,), dtype=torch.float32)
+            is_w13 = is_w2 = None
+        w13 = persistent_empty((count, 2 * inter, hidden // 2), dtype=torch.uint8, device=device)
+        w2 = persistent_empty((count, hidden, inter // 2), dtype=torch.uint8, device=device)
+
+        for i, ep in enumerate(prefixes):
+            self._copy(w13[i, :inter], self._sources[f"{ep}.gate_proj.weight"])
+            self._copy(w13[i, inter:], self._sources[f"{ep}.up_proj.weight"])
+            self._copy(w2[i], self._sources[f"{ep}.down_proj.weight"])
+            if scale_vectors is None:
+                gs_w13[i, 0] = self._sources[f"{ep}.gate_proj.weight_scale_2"].item()
+                gs_w13[i, 1] = self._sources[f"{ep}.up_proj.weight_scale_2"].item()
+                gs_w2[i] = self._sources[f"{ep}.down_proj.weight_scale_2"].item()
+
+        if scale_vectors is None:
+            for name, vec in (("weight_scale_2 (w13)", gs_w13), ("weight_scale_2 (w2)", gs_w2)):
+                if not bool(torch.isfinite(vec).all() & (vec > 0).all()):
+                    raise ValueError(f"Breeze expert {name} must be finite and positive")
+
+        global_w13 = persistent_empty((count, 2), dtype=torch.float32, device=device).copy_(gs_w13)
+        global_w2 = persistent_empty((count,), dtype=torch.float32, device=device).copy_(gs_w2)
+        input_w13 = None if is_w13 is None else persistent_empty((count, 2), dtype=torch.float32, device=device).copy_(is_w13)
+        input_w2 = None if is_w2 is None else persistent_empty((count,), dtype=torch.float32, device=device).copy_(is_w2)
+
+        if csf:
+            if f"{prefixes[0]}.gate_proj.weight_scale.nvfp4_csf_fixed" not in self._sources:
+                raise ValueError("Breeze CSF experts require nvfp4_csf_fixed and nvfp4_csf_exceptions slab storage")
+            slab13 = 16 * (1 + hidden // 32)
+            slab2 = 16 * (1 + inter // 32)
+            s13_fixed = persistent_empty((count, (2 * inter) // 16, slab13), dtype=torch.uint8, device=device)
+            s2_fixed = persistent_empty((count, hidden // 16, slab2), dtype=torch.uint8, device=device)
+
+            off13, off2, up_spans = [0], [0], []
+            for ep in prefixes:
+                gn = int(self._sources[f"{ep}.gate_proj.weight_scale.nvfp4_csf_exceptions"].shape[0])
+                un = int(self._sources[f"{ep}.up_proj.weight_scale.nvfp4_csf_exceptions"].shape[0])
+                dn = int(self._sources[f"{ep}.down_proj.weight_scale.nvfp4_csf_exceptions"].shape[0])
+                u0 = off13[-1] + gn
+                u1 = u0 + un
+                if un > 0:
+                    up_spans.append((u0, u1))
+                off13.append(u1)
+                off2.append(off2[-1] + dn)
+
+            s13_exc = persistent_empty((off13[-1],), dtype=torch.int32, device=device)
+            s2_exc = persistent_empty((off2[-1],), dtype=torch.int32, device=device)
+            half_slabs = inter // 16
+            for i, ep in enumerate(prefixes):
+                self._copy(s13_fixed[i, :half_slabs], self._sources[f"{ep}.gate_proj.weight_scale.nvfp4_csf_fixed"])
+                self._copy(s13_fixed[i, half_slabs:], self._sources[f"{ep}.up_proj.weight_scale.nvfp4_csf_fixed"])
+                self._copy(s2_fixed[i], self._sources[f"{ep}.down_proj.weight_scale.nvfp4_csf_fixed"])
+                g_src = self._sources[f"{ep}.gate_proj.weight_scale.nvfp4_csf_exceptions"]
+                u_src = self._sources[f"{ep}.up_proj.weight_scale.nvfp4_csf_exceptions"]
+                d_src = self._sources[f"{ep}.down_proj.weight_scale.nvfp4_csf_exceptions"]
+                g0, g1, u1 = off13[i], off13[i] + int(g_src.shape[0]), off13[i + 1]
+                if g1 > g0:
+                    self._copy(s13_exc[g0:g1].view(torch.uint32), g_src)
+                if u1 > g1:
+                    self._copy(s13_exc[g1:u1].view(torch.uint32), u_src)
+                d0, d1 = off2[i], off2[i + 1]
+                if d1 > d0:
+                    self._copy(s2_exc[d0:d1].view(torch.uint32), d_src)
+            self._session.flush()
+            if up_spans:
+                shift = torch.zeros((off13[-1],), dtype=torch.int32)
+                up_offset = inter * (hidden // 16)
+                for u0, u1 in up_spans:
+                    shift[u0:u1] = up_offset
+                s13_exc.add_(shift.to(device))
+            s13_offsets = persistent_empty((count + 1,), dtype=torch.int32, device=device).copy_(
+                torch.tensor(off13, dtype=torch.int32)
+            )
+            s2_offsets = persistent_empty((count + 1,), dtype=torch.int32, device=device).copy_(
+                torch.tensor(off2, dtype=torch.int32)
+            )
+            return prepare_breeze_nvfp4_csf_experts(
+                w13=w13, s13_fixed=s13_fixed, s13_exceptions=s13_exc, s13_offsets=s13_offsets,
+                w2=w2, s2_fixed=s2_fixed, s2_exceptions=s2_exc, s2_offsets=s2_offsets,
+                global_scale_w13=global_w13, global_scale_w2=global_w2,
+                input_scale_w13=input_w13, input_scale_w2=input_w2,
+                top_k=top_k, max_rows=self.max_rows, renormalize=renormalize, shared_add=shared_add,
+            )
+
+        s13 = persistent_empty((count, 2 * inter, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+        s2 = persistent_empty((count, hidden, inter // 16), dtype=torch.float8_e4m3fn, device=device)
+        for i, ep in enumerate(prefixes):
+            self._copy(s13[i, :inter], self._sources[f"{ep}.gate_proj.weight_scale"])
+            self._copy(s13[i, inter:], self._sources[f"{ep}.up_proj.weight_scale"])
+            self._copy(s2[i], self._sources[f"{ep}.down_proj.weight_scale"])
+        self._session.flush()
+        return prepare_breeze_nvfp4_experts(
+            w13=w13, s13=s13, w2=w2, s2=s2,
+            global_scale_w13=global_w13, global_scale_w2=global_w2,
+            input_scale_w13=input_w13, input_scale_w2=input_w2,
+            top_k=top_k, max_rows=self.max_rows, renormalize=renormalize, shared_add=shared_add,
+        )
+
     def load_fp4_experts(self, prefixes, *, hidden_size, intermediate_size, format, activation_mode,
                          intermediate_range=None, scale_vectors=None, swiglu_limit=None,
                          swiglu_clamp_after_silu=False,
@@ -1369,7 +1569,8 @@ class DirectWeightLoader:
                          weight_name="weight", activation="silu", w13_layout="w13", shared_columns=None,
                          global_scale_name="weight_scale_2", global_scale_kind="multiplier",
                          input_scale_name=None, activation_outer_scale="expert",
-                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0):
+                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0,
+                         top_k=None, renormalize=True, shared_add=True, world_size=1):
         """Prepare NVFP4 or MXFP4 experts, optionally compressing their block scales.
 
         The first two projection names fill the first and second w13 halves in that
@@ -1381,6 +1582,35 @@ class DirectWeightLoader:
         ``a16_max_tokens`` retains an A16 execution view of the same NVFP4
         weights and selects it by default up to the inclusive token cutoff.
         """
+        if self.uses_breeze:
+            self._require_open()
+            if format != "nvfp4":
+                raise ValueError(f"Breeze routed experts require NVFP4 storage (got {format!r})")
+            if activation != "silu":
+                raise ValueError(f"Breeze routed experts require SiLU activation (got {activation!r})")
+            if swiglu_limit is not None or swiglu_clamp_after_silu:
+                raise ValueError("Breeze routed experts do not support clamped SwiGLU limits")
+            if swiglu_alpha is not None or swiglu_beta is not None:
+                raise ValueError("Breeze routed experts do not support custom SwiGLU alpha/beta")
+            if w13_layout != "w13":
+                raise ValueError(f"Breeze routed experts require w13 layout (got {w13_layout!r})")
+            if tuple(projection_names) != ("up_proj", "gate_proj", "down_proj"):
+                raise ValueError(f"Breeze routed experts require standard projection_names (got {projection_names!r})")
+            if (weight_name != "weight" or scale_name != "weight_scale"
+                    or global_scale_name != "weight_scale_2" or global_scale_kind != "multiplier"
+                    or input_scale_name is not None or activation_outer_scale != "expert"):
+                raise ValueError("Breeze routed experts require standard weight/scale naming and multiplier semantics")
+            if shared_columns is not None or scale_compression is not None or a16_max_tokens:
+                raise ValueError("Breeze routed experts do not support shared_columns, scale_compression, or a16_max_tokens")
+            if a4_prefill is not None:
+                raise ValueError("Breeze routed experts do not support dual a4_prefill mode")
+            if intermediate_range is not None and tuple(intermediate_range) != (0, intermediate_size):
+                raise ValueError("Breeze routed experts do not support intermediate-dimension sharding")
+            return self._load_breeze_nvfp4_experts(
+                prefixes, hidden_size=hidden_size, intermediate_size=intermediate_size,
+                csf=False, activation_mode=activation_mode, scale_vectors=scale_vectors,
+                top_k=top_k, renormalize=renormalize, shared_add=shared_add, world_size=world_size,
+            )
         import torch
         from b12x.moe import fused_moe as moe
         from b12x._lib.intrinsics.reference import swizzle_block_scale
@@ -1723,6 +1953,7 @@ class DirectWeightLoader:
     def load_nvfp4_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_vectors,
         intermediate_range=None, scale_scratch=None, swiglu_limit=None, activation_mode="a4", a4_prefill=None,
+        top_k=None, renormalize=True, shared_add=True, world_size=1,
     ):
         """Prepare routed NVFP4 experts from packed rank-local checkpoint views.
 
@@ -1735,6 +1966,19 @@ class DirectWeightLoader:
         call expands them into the caller-owned buffers, which serialized layers
         can share through replay.
         """
+        if self.uses_breeze:
+            self._require_open()
+            if swiglu_limit is not None:
+                raise ValueError("Breeze routed experts do not support clamped SwiGLU limits")
+            if a4_prefill is not None:
+                raise ValueError("Breeze routed experts do not support dual a4_prefill mode")
+            if intermediate_range is not None and tuple(intermediate_range) != (0, intermediate_size):
+                raise ValueError("Breeze routed experts do not support intermediate-dimension sharding")
+            return self._load_breeze_nvfp4_experts(
+                prefixes, hidden_size=hidden_size, intermediate_size=intermediate_size,
+                csf=True, activation_mode=activation_mode, scale_vectors=scale_vectors,
+                top_k=top_k, renormalize=renormalize, shared_add=shared_add, world_size=world_size,
+            )
         import torch
         from b12x.moe import fused_moe as moe
 

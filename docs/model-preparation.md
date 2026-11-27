@@ -607,6 +607,39 @@ PNG, JPEG, static WebP, and non-animated GIF data URLs are accepted.
 For Qwen3.8 Flash, each feature slot holds 16,384 BF16 vectors of width 2,560: 80 MiB per
 rank. Four image slots therefore reserve 320 MiB even with 32 active request slots.
 
+### Jetson Thor (SM110)
+
+On Jetson Thor (SM110, 128 GB unified memory, platform identifier `thor`),
+`qwen3.8-flash` (`nvidia/Qwen3.8-Flash-Next-FP4-Local` at
+revision `b9ce18a6887e18c089fdea8509a33e63429a3300`) prepares with Breeze as its
+native kernel library instead of b12x. Install the `breeze` package into the
+preparation environment before running `ignition export` (for example with
+`uv pip install --python .venv/bin/python --no-deps /path/to/breeze`); Breeze is
+not required on SM103/SM120/SM121 hosts.
+
+SM110 preparation supports single-GPU (TP1) execution with native MTP
+speculative decoding and vision, and rejects TP > 1, `--speculative-method
+dflash2`, `--mixed-prefill`, `--force-moe-decode-a16`, `--online-mxfp8`,
+`--shard-hyperconnections`, and `--native-dense-activations`. Export with
+bounded concurrency on 128 GB unified memory:
+
+```sh
+.venv/bin/ignition export qwen3.8-flash --max-concurrency 4
+```
+
+Qualified on one Jetson Thor (SM110, Breeze commit `51ab00e`) with concurrency
+4, MTP5, vision, and `--kv-cache-limit context`: export produces 71 graphs and
+3,262 exported kernels, serving loads 69.9 GiB of weights plus 4.1 GiB of FP8 KV
+cache (262,400 tokens and 29 snapshot slots; 77.9 GiB total resident footprint
+with the 26.8 GiB PLE table served from NVMe through a 1 GiB host row cache),
+and passes math, multi-turn prefix reuse, concurrent batch-4 mixed EOS,
+7,107-token multi-chunk prefill, vision, and step-0 greedy logprob parity
+between MTP5 and MTP0 (`max_logprob_diff = 0.000000`). Measured single-stream
+AIPerf throughput (`c=1`, 20 requests, greedy): 29.9–30.4 tok/s (MTP0),
+46.3–49.2 tok/s (MTP3), and 47.4–49.6 tok/s (MTP5) on SPEED-Bench writing and
+summarization (439–472 ms TTFT), and 46.2 tok/s (MTP5, 911 ms TTFT) at ISL 2048
+/ OSL 250.
+
 N-gram tables use indirect delivery exclusively: every graph consumes compact
 GPU row buffers filled by Helios. Qwen PLE tables are stored once in the core.
 Helios reads the 26.8 GiB table from disk by default, sharing the reader and

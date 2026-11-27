@@ -167,3 +167,90 @@ def run_short_conv(plan, *, scratch, x, conv_weight, query_start_loc, state_slot
               num_accepted_tokens, request_is_prefill, num_seqs, num_tokens,
               conv_state, out, gathered_state, request_ids, conv_bias, plan.handle)
     return out
+
+
+class PreparedShortConv:
+    """Depthwise causal conv + SiLU (with optional dilation and residual add) backed by ``breeze.conv``."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        *,
+        state_shape: tuple[int, int, int],
+        rows: int,
+        session,
+        dilation: int = 1,
+        index_dtype: torch.dtype = torch.int64,
+        has_state_dtype: torch.dtype | None = torch.bool,
+        accepted_dtype: torch.dtype | None = torch.int32,
+        residual: bool = False,
+        null_slot: int = 0,
+        max_rows: int | None = None,
+    ) -> None:
+        from breeze import conv
+        from ignition.preparation.breeze import breeze_op_key
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        breeze = getattr(session, "breeze", None)
+        if breeze is None:
+            raise RuntimeError("PreparedShortConv requires a Breeze preparation session")
+        record_numeric_tensor(weight)
+        self.rows = int(rows)
+        self.null_slot = int(null_slot)
+        target_rows = self.rows if max_rows is None else max(self.rows, int(max_rows))
+        cache_key = (
+            "conv", weight.data_ptr(), tuple(weight.shape),
+            (int(state_shape[1]), int(state_shape[2])), int(dilation),
+            index_dtype, has_state_dtype, accepted_dtype, bool(residual),
+        )
+        self.prepared = breeze.get_or_prepare_rows(
+            cache_key,
+            target_rows,
+            lambda prepared_max: conv.prepare(
+                weight,
+                calls=conv.Calls(
+                    dtype=weight.dtype,
+                    state_shape=tuple(int(v) for v in state_shape),
+                    index_dtype=index_dtype,
+                    has_state_dtype=has_state_dtype,
+                    accepted_dtype=accepted_dtype,
+                    residual=residual,
+                ),
+                max_rows=prepared_max,
+                dilation=int(dilation),
+            ),
+            keep=(weight,),
+        )
+        self.prepared_key = breeze_op_key(self.prepared)
+        declare(session, (conv.tune_entry(self.prepared, (self.rows,)),))
+
+    def functional(self, *, session):
+        del session
+        return self
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        conv_state: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        slots: torch.Tensor,
+        has_state: torch.Tensor | None = None,
+        num_accepted: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Breeze leaves padding / null_slot output rows untouched; zero-init defines them.
+        out = torch.zeros_like(x)
+        torch.ops.breeze.conv(
+            x,
+            self.prepared_key,
+            conv_state,
+            out,
+            cu_seqlens,
+            slots,
+            has_state=has_state,
+            num_accepted=num_accepted,
+            null_slot=self.null_slot,
+            residual=residual,
+        )
+        return out

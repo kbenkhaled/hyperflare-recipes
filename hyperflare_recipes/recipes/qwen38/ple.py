@@ -432,47 +432,85 @@ class PreparedPLE:
             name=f"{name}.value",
         )
         self.partitions = partitions
-        if partitions is None:
-            args = {
-                "x": scratch.normalized,
-                "conv_weight": module.conv1d.weight.squeeze(1),
-                "query_start_loc": metadata.query_start_loc,
-                "state_slot_ids": metadata.convolution_slots,
-                "state_is_fresh": metadata.fresh,
-                "num_accepted_tokens": metadata.accepted_tokens,
-                "num_seqs": metadata.num_seqs,
-                "num_tokens": metadata.num_tokens,
-                "conv_state": convolution_state,
-                "out": scratch.convolved,
-            }
-            self.convolution_plan = short_conv.plan(
-                short_conv.Caps(
-                    device=self.device,
-                    mode=mode,
-                    channels=10240,
-                    kernel_size=4,
-                    dilation=3,
-                    max_tokens=self.tokens,
-                    max_seqs=sequences,
-                    max_state_slots=convolution_state.shape[0],
-                    max_speculative_tokens=convolution_state.shape[2] - 9,
-                ),
-                invocation=short_conv.invocation_from_tensors(**args),
+        self.breeze_conv = None
+        if getattr(session, "breeze", None) is not None:
+            from hyperflare_recipes.components.recurrent import PreparedShortConv
+            from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+
+            self.norm_key = PreparedRMSNorm(
+                scratch.key, module.norm_key.weight.detach(), scratch.key,
+                eps=float(module.norm_key.eps), session=session, name=f"{name}.norm_key",
+                zero_centered=True, group=2560, rows=self.tokens * 4,
             )
-            self.convolution_binding = self._prepare_binding(
-                self.convolution_plan,
-                args,
-                session,
-                f"{name}.convolution",
-                short_conv.bind,
-                bind_plan=True,
-                attribute="convolution_binding",
-                workspace=workspace,
+            self.norm_query = PreparedRMSNorm(
+                scratch.normalized, module.norm_query.weight.detach(), scratch.normalized,
+                eps=float(module.norm_query.eps), session=session, name=f"{name}.norm_query",
+                zero_centered=True, group=2560, rows=self.tokens * 4,
+            )
+            self.norm_conv = PreparedRMSNorm(
+                scratch.normalized, module.norm_conv.weight.detach(), scratch.normalized,
+                eps=float(module.norm_conv.eps), session=session, name=f"{name}.norm_conv",
+                zero_centered=True, group=2560, rows=self.tokens * 4,
+            )
+            # Prefill must never take the speculative conv path even when conv_state has speculative columns.
+            self.speculative_conv = (mode == "decode") and (convolution_state.shape[2] > 9)
+            if partitions is not None:
+                raise ValueError("Breeze PLE does not support partitioned mixed-prefill")
+            self.breeze_conv = PreparedShortConv(
+                module.conv1d.weight.squeeze(1).contiguous(),
+                state_shape=tuple(convolution_state.shape),
+                rows=self.tokens,
+                session=session,
+                dilation=3,
+                index_dtype=torch.int64,
+                has_state_dtype=torch.bool,
+                accepted_dtype=torch.int32 if self.speculative_conv else None,
+                residual=True,
+                null_slot=0,
             )
         else:
-            self.convolutions = tuple(PreparedPLEConvolution(module, part.scratch, convolution_state,
-                part.metadata, mode=part.mode, session=session, name=f"{name}.{part.mode}", workspace=workspace)
-                for part in partitions.parts)
+            self.norm_key, self.norm_query, self.norm_conv = module.norm_key, module.norm_query, module.norm_conv
+            if partitions is None:
+                args = {
+                    "x": scratch.normalized,
+                    "conv_weight": module.conv1d.weight.squeeze(1),
+                    "query_start_loc": metadata.query_start_loc,
+                    "state_slot_ids": metadata.convolution_slots,
+                    "state_is_fresh": metadata.fresh,
+                    "num_accepted_tokens": metadata.accepted_tokens,
+                    "num_seqs": metadata.num_seqs,
+                    "num_tokens": metadata.num_tokens,
+                    "conv_state": convolution_state,
+                    "out": scratch.convolved,
+                }
+                self.convolution_plan = short_conv.plan(
+                    short_conv.Caps(
+                        device=self.device,
+                        mode=mode,
+                        channels=10240,
+                        kernel_size=4,
+                        dilation=3,
+                        max_tokens=self.tokens,
+                        max_seqs=sequences,
+                        max_state_slots=convolution_state.shape[0],
+                        max_speculative_tokens=convolution_state.shape[2] - 9,
+                    ),
+                    invocation=short_conv.invocation_from_tensors(**args),
+                )
+                self.convolution_binding = self._prepare_binding(
+                    self.convolution_plan,
+                    args,
+                    session,
+                    f"{name}.convolution",
+                    short_conv.bind,
+                    bind_plan=True,
+                    attribute="convolution_binding",
+                    workspace=workspace,
+                )
+            else:
+                self.convolutions = tuple(PreparedPLEConvolution(module, part.scratch, convolution_state,
+                    part.metadata, mode=part.mode, session=session, name=f"{name}.{part.mode}", workspace=workspace)
+                    for part in partitions.parts)
         self.token_rows = torch.arange(
             self.tokens, dtype=torch.int32, device=self.device
         ).view(-1, 1)
@@ -505,6 +543,11 @@ class PreparedPLE:
         self.embedding_lookup.functional(session=session)
         self.key_projection.functional(session=session)
         self.value_projection.functional(session=session)
+        if self.breeze_conv is not None:
+            self.norm_key.functional(session=session)
+            self.norm_query.functional(session=session)
+            self.norm_conv.functional(session=session)
+            self.breeze_conv.functional(session=session)
         if self.partitions is not None:
             for convolution in self.convolutions:
                 convolution.functional(session=session)
@@ -512,7 +555,7 @@ class PreparedPLE:
         return self
 
     def _finalize_functional(self):
-        if self.partitions is None:
+        if self.breeze_conv is None and self.partitions is None:
             self.convolution_scratch = tuple((tuple(t.shape), tuple(t.stride()), t.dtype)
                 for t in (self.convolution_binding.gathered_state, self.convolution_binding.request_ids))
             self.convolution_binding = None
@@ -558,13 +601,13 @@ class PreparedPLE:
 
     def __call__(self, source: torch.Tensor, metadata, partitions=None) -> torch.Tensor:
         embedding = self.embedding_lookup(source, metadata)
-        key = self.module.norm_key(self.key_projection(embedding)).view(self.tokens, 4, 2560)
+        key = self.norm_key(self.key_projection(embedding)).view(self.tokens, 4, 2560)
         value = self.value_projection(embedding)
-        query = self.module.norm_query(source.view(self.tokens, 10240)).view(self.tokens, 4, 2560)
+        query = self.norm_query(source.view(self.tokens, 10240)).view(self.tokens, 4, 2560)
         gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(2560)
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         gated = (torch.sigmoid(gate) * value.unsqueeze(1)).flatten(1)
-        normalized = self.module.norm_conv(gated)
+        normalized = self.norm_conv(gated)
         token_rows = torch.arange(self.tokens, dtype=torch.int32, device=source.device).view(-1, 1)
         sequence_rows = torch.arange(metadata.query_start_loc.numel() - 1, dtype=torch.int32, device=source.device).view(1, -1)
         live = ((token_rows >= metadata.query_start_loc[:-1].view(1, -1))
@@ -574,6 +617,15 @@ class PreparedPLE:
             & (token_rows < metadata.num_tokens)).any(dim=1, keepdim=True)
         gated = gated.masked_fill(~live, 0)
         normalized = normalized.masked_fill(~live, 0)
+        if self.breeze_conv is not None and partitions is None:
+            return self.breeze_conv(
+                normalized, self.state,
+                cu_seqlens=metadata.query_start_loc,
+                slots=metadata.convolution_slots,
+                has_state=~metadata.fresh,
+                num_accepted=metadata.accepted_tokens if self.speculative_conv else None,
+                residual=gated,
+            )
         if partitions is None:
             convolved = torch.empty_like(normalized)
             gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=source.device)

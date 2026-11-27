@@ -43,7 +43,60 @@ class PreparedTorchRMSNorm:
 
 
 class PreparedRMSNorm:
-    def __init__(self, source, weight, output, *, eps, session, name, zero_centered=False, residual=None):
+    def __init__(self, source, weight, output, *, eps, session, name, zero_centered=False, residual=None,
+                 group=None, form_name=None, rows=None):
+        breeze = getattr(session, "breeze", None)
+        if breeze is not None:
+            from breeze import norm
+            from ignition.preparation.breeze import breeze_op_key
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            chosen_form = form_name or ("full" if residual is not None else "plain")
+            forms = {"plain": norm.Form.PLAIN, "gated": norm.Form.GATED}
+            if chosen_form not in forms:
+                raise ValueError(f"unsupported Breeze norm form: {chosen_form!r}")
+            if chosen_form == "plain" and residual is not None:
+                raise ValueError("plain Breeze RMSNorm does not accept a residual tensor")
+            if (source.ndim != 2 or output.ndim != 2
+                    or source.dtype != torch.bfloat16 or output.dtype != torch.bfloat16
+                    or weight.dtype not in (torch.bfloat16, torch.float32)
+                    or source.device.type != "cuda" or weight.device != source.device or output.device != source.device
+                    or not (source.is_contiguous() and weight.is_contiguous() and output.is_contiguous())):
+                raise ValueError("Breeze RMSNorm requires contiguous CUDA BF16 activations and supported weight dtypes")
+            if eps <= 0 or not float(eps) < float("inf"):
+                raise ValueError("RMSNorm requires a finite positive eps")
+            if chosen_form == "plain" and (source.shape != output.shape or weight.shape != source.shape[1:]):
+                raise ValueError("plain RMSNorm requires matching source/output shapes and weight width")
+            if chosen_form == "gated" and weight.shape != output.shape[1:]:
+                raise ValueError("fused RMSNorm requires weight width matching output width")
+            if residual is not None and (
+                    residual.shape != output.shape or residual.dtype != output.dtype
+                    or residual.device != output.device or not residual.is_contiguous()):
+                raise ValueError("RMSNorm residual must match output shape, dtype, and CUDA device")
+
+            record_numeric_tensor(weight)
+            self._breeze = True
+            self.form_name = chosen_form
+            self.output = output
+            cache_key = (
+                "norm", weight.data_ptr(), tuple(weight.shape), weight.dtype,
+                float(eps), chosen_form, bool(zero_centered), group,
+            )
+            self._breeze_prepared = breeze.get_or_prepare(
+                cache_key,
+                lambda: norm.prepare(
+                    weight, eps=float(eps), form=forms[chosen_form],
+                    zero_centered=bool(zero_centered), group=group,
+                ),
+                keep=(weight,),
+            )
+            self._breeze_key = breeze_op_key(self._breeze_prepared)
+            n_rows = int(rows) if rows is not None else (
+                int(source.shape[0]) * (int(source.shape[1]) // int(group) if group is not None else 1)
+            )
+            declare(session, (norm.tune_entry(self._breeze_prepared, (n_rows,)),))
+            return
+        self._breeze = False
         if (source.ndim != 2 or source.shape != output.shape or weight.shape != source.shape[1:]
                 or source.dtype not in (torch.bfloat16, torch.float32) or output.dtype != torch.bfloat16
                 or weight.dtype not in (torch.bfloat16, torch.float32)
@@ -94,11 +147,27 @@ class PreparedRMSNorm:
             prepare_call=lambda state: PreparedCall(run=lambda: state.launch(prepared_source, weight, output, **kwargs)),
             benchmark_call=benchmark),))
 
-    def functional(self):
+    def functional(self, *, session=None):
+        del session
+        if self._breeze:
+            self.output = None
+            return self
         return _FunctionalRMSNorm(self.weight, self.plan, self.eps, self.zero_centered,
                                   self.add_residual, self.staging is not None)
 
-    def __call__(self, source, residual=None):
+    def __call__(self, source, residual=None, *, scale_logits=None):
+        if self._breeze:
+            if self.form_name == "gated":
+                residual_out = torch.empty_like(residual)
+                use_bound = self.output is not None and self.output.data_ptr() != residual.data_ptr()
+                out = self.output if use_bound else torch.empty_like(residual)
+                torch.ops.breeze.norm_gated(source, self._breeze_key, out, residual, residual_out, scale_logits)
+                return residual_out, out
+            if residual is not None or scale_logits is not None:
+                raise ValueError("plain Breeze RMSNorm does not accept residual or scale_logits")
+            out = torch.empty_like(source) if self.output is None else self.output
+            torch.ops.breeze.norm(source, self._breeze_key, out)
+            return out
         original_source = source
         if self.staging is not None:
             self.staging.copy_(source)

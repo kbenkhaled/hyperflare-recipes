@@ -15,9 +15,140 @@ from b12x.moe.fused_moe.workloads import TUNING_WORKLOAD_VERSION
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
 from hyperflare_recipes.fixtures import fused_moe as moe_fixtures
+from ignition.preparation.breeze import BreezeBuffers, breeze_op_key
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
+
+
+@weight_container(("tensors",))
+@dataclass(frozen=True, eq=False)
+class BreezeExpertsWeight:
+    """One prepared Breeze routed-experts layer owning its stored device tensors."""
+
+    experts: object
+    tensors: tuple[torch.Tensor, ...]
+    num_experts: int
+    hidden_size: int
+    intermediate_size: int
+    fused_routing: bool = True
+    has_shared_add: bool = True
+    has_csf_blocks: bool = False
+
+    @property
+    def device(self) -> torch.device:
+        return self.experts.device
+
+
+def prepare_breeze_nvfp4_csf_experts(
+    *,
+    w13: torch.Tensor,
+    s13_fixed: torch.Tensor,
+    s13_exceptions: torch.Tensor,
+    s13_offsets: torch.Tensor,
+    w2: torch.Tensor,
+    s2_fixed: torch.Tensor,
+    s2_exceptions: torch.Tensor,
+    s2_offsets: torch.Tensor,
+    global_scale_w13: torch.Tensor,
+    global_scale_w2: torch.Tensor,
+    input_scale_w13: torch.Tensor | None,
+    input_scale_w2: torch.Tensor | None,
+    top_k: int,
+    max_rows: int,
+    renormalize: bool = True,
+    shared_add: bool = True,
+    dtype: torch.dtype = torch.bfloat16,
+) -> BreezeExpertsWeight:
+    from breeze import moe
+
+    input_scale = (
+        None
+        if input_scale_w13 is None or input_scale_w2 is None
+        else moe.Pair(w13=input_scale_w13, w2=input_scale_w2)
+    )
+    prepared = moe.prepare(
+        moe.Nvfp4Csf(
+            w13=w13,
+            s13=moe.CsfScales(fixed=s13_fixed, exceptions=s13_exceptions, offsets=s13_offsets),
+            w2=w2,
+            s2=moe.CsfScales(fixed=s2_fixed, exceptions=s2_exceptions, offsets=s2_offsets),
+            global_scale=moe.Pair(w13=global_scale_w13, w2=global_scale_w2),
+            input_scale=input_scale,
+        ),
+        activation=moe.Activation.SILU,
+        top_k=top_k,
+        max_rows=max_rows,
+        dtype=dtype,
+        routing=moe.Routing(renormalize=renormalize),
+        shared_add=shared_add,
+    )
+    tensors = tuple(prepared.layer.tensors)
+    for tensor in tensors:
+        record_numeric_tensor(tensor)
+    return BreezeExpertsWeight(
+        experts=prepared,
+        tensors=tensors,
+        num_experts=int(w13.shape[0]),
+        hidden_size=int(w2.shape[1]),
+        intermediate_size=int(w2.shape[2]) * 2,
+        has_shared_add=shared_add,
+    )
+
+
+def prepare_breeze_nvfp4_experts(
+    *,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    global_scale_w13: torch.Tensor,
+    global_scale_w2: torch.Tensor,
+    input_scale_w13: torch.Tensor | None = None,
+    input_scale_w2: torch.Tensor | None = None,
+    top_k: int,
+    max_rows: int,
+    renormalize: bool = True,
+    shared_add: bool = True,
+    in_place: bool = True,
+    dtype: torch.dtype = torch.bfloat16,
+) -> BreezeExpertsWeight:
+    from breeze import moe
+
+    input_scale = (
+        None
+        if input_scale_w13 is None or input_scale_w2 is None
+        else moe.Pair(w13=input_scale_w13, w2=input_scale_w2)
+    )
+    prepared = moe.prepare(
+        moe.Nvfp4(
+            w13=w13,
+            s13=s13,
+            w2=w2,
+            s2=s2,
+            global_scale=moe.Pair(w13=global_scale_w13, w2=global_scale_w2),
+            input_scale=input_scale,
+            in_place=in_place,
+        ),
+        activation=moe.Activation.SILU,
+        top_k=top_k,
+        max_rows=max_rows,
+        dtype=dtype,
+        routing=moe.Routing(renormalize=renormalize),
+        shared_add=shared_add,
+    )
+    tensors = tuple(prepared.layer.tensors)
+    for tensor in tensors:
+        record_numeric_tensor(tensor)
+    return BreezeExpertsWeight(
+        experts=prepared,
+        tensors=tensors,
+        num_experts=int(w13.shape[0]),
+        hidden_size=int(w2.shape[1]),
+        intermediate_size=int(w2.shape[2]) * 2,
+        has_shared_add=shared_add,
+    )
 
 
 def _prepare_scale_expansion(state, *, ids, experts, workspace):
@@ -213,6 +344,35 @@ class PreparedRoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, routing=None, router=None, route_output=None, activation_mode=None,
                  a_scales=None, reserve_sms: int = 0):
+        if isinstance(experts, BreezeExpertsWeight):
+            from breeze import moe
+
+            breeze = getattr(session, "breeze", None)
+            if breeze is None:
+                raise RuntimeError("BreezeExpertsWeight requires a Breeze preparation session")
+            if a_scales is not None or reserve_sms:
+                raise ValueError("Breeze routed experts do not support a_scales or reserve_sms")
+            self._breeze_mode = True
+            self.device = source.device
+            self.rows = int(source.shape[0])
+            self.experts = experts
+            self._breeze_prepared = experts.experts
+            if self.rows > self._breeze_prepared.problem.max_rows:
+                raise ValueError(
+                    f"MoE rows {self.rows} exceed prepared Breeze max_rows {self._breeze_prepared.problem.max_rows}"
+                )
+            self.has_shared_add = experts.has_shared_add
+            self.output = output
+            self.output_layout = (tuple(output.shape), output.stride(), output.dtype)
+            self._breeze_key = breeze_op_key(self._breeze_prepared)
+            declare(session, (moe.tune_entry(self._breeze_prepared, (self.rows,)),))
+            self._breeze_buffers = BreezeBuffers(
+                breeze,
+                session,
+                lambda e=self._breeze_prepared: ((s := moe.sizes(e)).workspace, s.state),
+            )
+            return
+        self._breeze_mode = False
         from b12x.moe.fused_moe._binding_ops import materialize_scale_templates
 
         materialize_scale_templates(experts)
@@ -345,6 +505,9 @@ class PreparedRoutedExperts:
 
     def functional(self, *, session):
         """Keep prepared kernels and allocate routed outputs and scratch in the forward."""
+        if self._breeze_mode:
+            self.output = None
+            return self
         if self.output is not None:
             if self.experts.has_csf_blocks and not isinstance(self.preparation_arena, ScratchArena):
                 raise ValueError("functional compressed experts require an arena preparation-release boundary")
@@ -391,7 +554,35 @@ class PreparedRoutedExperts:
 
     def __call__(self, source=None, ids=None, weights=None, *, router_logits=None, selected_logits=None,
                  image_mask=None, num_valid_tokens=None, prequant_a_values=None, prequant_a_scales=None,
-                 a_scales=None):
+                 a_scales=None, shared_rows=None, shared_gate=None):
+        if self._breeze_mode:
+            if router_logits is None:
+                raise ValueError("Breeze routed experts require router_logits for fused routing")
+            if ids is not None or weights is not None:
+                raise ValueError("Breeze fused-routing experts do not accept precomputed route ids or weights")
+            if (image_mask is not None or num_valid_tokens is not None
+                    or prequant_a_values is not None or prequant_a_scales is not None or a_scales is not None):
+                raise ValueError("Breeze routed experts do not support image_mask, num_valid_tokens, prequant_a, or a_scales")
+            if (shared_rows is not None or shared_gate is not None) and not self.has_shared_add:
+                raise ValueError("shared_rows/shared_gate require BreezeExpertsWeight prepared with shared_add=True")
+            output = self.output
+            if output is None:
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            ws, st = self._breeze_buffers.get()
+            torch.ops.breeze.moe(
+                source,
+                self._breeze_key,
+                output,
+                ws,
+                st,
+                logits=router_logits,
+                shared_rows=shared_rows,
+                shared_gate=shared_gate,
+            )
+            return output
+        if shared_rows is not None or shared_gate is not None:
+            raise ValueError("shared_rows/shared_gate require Breeze fused-routing experts")
         if self.output is None:
             from b12x.moe.fused_moe._binding_ops import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,

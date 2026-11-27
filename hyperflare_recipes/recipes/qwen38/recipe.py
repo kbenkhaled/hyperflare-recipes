@@ -13,6 +13,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import (
+    B12X_CAPABILITIES,
+    BREEZE_CAPABILITIES,
     Checkpoint,
     RankCosts,
     RankUsage,
@@ -118,6 +120,19 @@ class Qwen38Parameters(RecipeParameters):
             or self.draft_quantization.draft_head_quantization is not None
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+        if any(gpu.capability in BREEZE_CAPABILITIES for gpu in context.gpus):
+            if context.world_size is not None and context.world_size != 1:
+                raise UsageError("Qwen3.8 on Breeze (SM110) currently supports only single-GPU (TP1) execution")
+            if self.speculation is not None and self.speculation.method == "dflash2":
+                raise UsageError("Qwen3.8 on Breeze (SM110) does not support --speculative-method dflash2")
+            if self.mixed_prefill is not None and self.mixed_prefill.enabled:
+                raise UsageError("Qwen3.8 on Breeze (SM110) does not support --mixed-prefill")
+            if self.online_mxfp8.enabled:
+                raise UsageError("Qwen3.8 on Breeze (SM110) does not support --online-mxfp8")
+            if self.shard_hyperconnections:
+                raise UsageError("Qwen3.8 on Breeze (SM110) does not support --shard-hyperconnections")
+            if self.native_dense_activations.enabled:
+                raise UsageError("Qwen3.8 on Breeze (SM110) does not support --native-dense-activations")
 
     def to_dict(self, context: ParameterContext | None = None) -> dict:
         result = super().to_dict(context)
@@ -138,6 +153,20 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
     speculation = plan.speculation
     draft_snapshot = None
+    if any(gpu.capability in BREEZE_CAPABILITIES for gpu in plan.gpus):
+        params = plan.parameters
+        if plan.world_size != 1:
+            raise UsageError("Qwen3.8 on Breeze (SM110) currently supports only single-GPU (TP1) execution")
+        if speculation is not None and speculation.method == "dflash2":
+            raise UsageError("Qwen3.8 on Breeze (SM110) does not support --speculative-method dflash2")
+        if params.mixed_prefill is not None and params.mixed_prefill.enabled:
+            raise UsageError("Qwen3.8 on Breeze (SM110) does not support --mixed-prefill")
+        if params.online_mxfp8.enabled:
+            raise UsageError("Qwen3.8 on Breeze (SM110) does not support --online-mxfp8")
+        if params.shard_hyperconnections:
+            raise UsageError("Qwen3.8 on Breeze (SM110) does not support --shard-hyperconnections")
+        if params.native_dense_activations.enabled:
+            raise UsageError("Qwen3.8 on Breeze (SM110) does not support --native-dense-activations")
     if speculation is not None and speculation.method == "dflash2":
         from huggingface_hub import snapshot_download
         from .draft_config import REPOSITORY, REVISION
@@ -249,4 +278,5 @@ RECIPE = Recipe(
     }),
     max_images=4,
     image_bytes=32 << 20,
+    capabilities=B12X_CAPABILITIES + BREEZE_CAPABILITIES,
 )

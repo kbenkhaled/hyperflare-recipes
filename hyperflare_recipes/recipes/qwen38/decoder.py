@@ -19,7 +19,7 @@ from ignition.preparation.persistent import allocated_tensor_bytes
 from .checkpoint_schema import TEXT_PREFIX
 from ignition.preparation.scratch import ScratchArena
 
-from .hyperconnection import packed_down_projection, hyperconnection_extents
+from .hyperconnection import packed_down_projection, prepare_breeze_mix, hyperconnection_extents
 from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
@@ -75,7 +75,8 @@ class ModelWeights:
     def load(cls, manifest: CheckpointManifest, device: torch.device,
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
-             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False) -> ModelWeights:
+             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
+             max_rows: int = 4096) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -94,7 +95,7 @@ class ModelWeights:
         before = allocated_tensor_bytes(device)
         layers = []
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
-                              force_moe_decode_a16=force_moe_decode_a16) as loader:
+                              force_moe_decode_a16=force_moe_decode_a16, max_rows=max_rows) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
@@ -105,14 +106,17 @@ class ModelWeights:
                 if tree.get_submodule(prefix).block_inject_weight is not None:
                     names += ("block_inject_weight",)
                 extents = hyperconnection_extents(shard, shard_hyperconnections)
-                packed = tree.get_submodule(prefix).block_inject_weight is not None
+                packed = not loader.uses_breeze and tree.get_submodule(prefix).block_inject_weight is not None
                 for temporary in (False, True):
                     selected = tuple(name for name in names
                         if (packed and name in ("input_mix_weight_down", "block_inject_weight")) == temporary)
                     if selected:
                         parameters(tuple(f"{prefix}.{name}.weight" for name in selected),
                                    tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
-                packed_down_projection(tree.get_submodule(prefix))
+                if loader.uses_breeze:
+                    prepare_breeze_mix(tree.get_submodule(prefix), max_rows=max_rows)
+                else:
+                    packed_down_projection(tree.get_submodule(prefix))
 
             parameters((f"{TEXT_PREFIX}.embed_tokens.weight", "lm_head.weight"),
                        (None, slice(*shard.partition(248320))))
@@ -424,6 +428,12 @@ class PreparedDecoder:
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
         self.layers, self.reductions, self.pipelined_reductions = [], [], []
+        from hyperflare_recipes.components.gated_delta import GDNState
+
+        use_breeze = getattr(session, "breeze", None) is not None
+        self._breeze_mode = use_breeze
+        self._qsa_batch = int(state.qsa.main_block_table.shape[0])
+        self._qsa_tokens = int(state.tokens)
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, layer_scratch.hyperconnection,
@@ -438,10 +448,21 @@ class PreparedDecoder:
                     workspace=workspaces, projection_workspace=workspaces,
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
-                    qsa_shard_mode=qsa_shard_mode, coordinator=coordinator)
+                    qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
+                    fixed_stride=verification)
             else:
+                # Breeze bounds-checks runtime slot IDs against state.shape[0], so pass the full
+                # reserved virtual state extent while preparation backs only active rows.
+                gdn_state = (
+                    GDNState(
+                        state.pool.reserved_region(f"gdn.{index}.convolution"),
+                        state.pool.reserved_region(f"gdn.{index}.recurrent"),
+                    )
+                    if use_breeze
+                    else state.pool.gdn[index]
+                )
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
-                    layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
+                    layer_scratch.gdn, gdn_state, layer_gdn_meta, mode=state.mode,
                     session=session, name=f"{prefix}.gdn", checkpoint_export=False,
                     workspace=workspaces, projection_workspace=workspaces,
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
@@ -482,9 +503,10 @@ class PreparedDecoder:
             if progress is not None:
                 progress(f"prepared {name} layer {index + 1}/48")
         module = language.layers[1].ple
+        ple_state = state.pool.reserved_region("ple_convolution") if use_breeze else state.pool.ple_convolution
         self.ple = PreparedPLE(module,
             {key: getattr(module, key).weight for key in ("key_proj", "value_proj")},
-            scratch.residual, scratch.ple, state.pool.ple_convolution, state.ple, ple_table,
+            scratch.residual, scratch.ple, ple_state, state.ple, ple_table,
             mode=state.mode, session=session, name=f"{name}.ple", workspace=workspaces,
             partitions=getattr(state, "ple_partitions", None),
             runtime=runtime if barrier_runtime is None else barrier_runtime, coordinator=coordinator,
@@ -743,6 +765,13 @@ class PreparedDecoder:
         if self.pipelined_prefill:
             residual, normalized = self._run_pipelined(runtime, residual, capture)
         else:
+            qsa_routing = None
+            if self._breeze_mode:
+                from .attention import prepare_breeze_qsa_routing
+
+                qsa_routing = prepare_breeze_qsa_routing(
+                    runtime.qsa, batch=self._qsa_batch, tokens=self._qsa_tokens, fixed_stride=self.verification
+                )
             normalized = None
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
@@ -754,7 +783,11 @@ class PreparedDecoder:
                     block = attention(mixed, records=layer_records, metadata=runtime.gdn,
                                       partitions=getattr(runtime, "gdn_partitions", None))
                 else:
-                    block = attention(mixed, runtime.qsa)
+                    block = (
+                        attention(mixed, runtime.qsa, routing=qsa_routing)
+                        if qsa_routing is not None
+                        else attention(mixed, runtime.qsa)
+                    )
                 if self.reductions:
                     block = self.reductions[index][0](block)
                 residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)

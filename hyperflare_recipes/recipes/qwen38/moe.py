@@ -188,9 +188,16 @@ class PreparedQwenMoe:
         self.routed_output, self.output = scratch.routed_output, scratch.output
         self.router_projection = UnquantizedProjection(source, weights.router, self.router_logits,
             session=session, name=f"{name}.router")
-        self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk")
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace)
+        from hyperflare_recipes.components.moe import BreezeExpertsWeight
+
+        if isinstance(weights.experts, BreezeExpertsWeight):
+            self.routing = self.concurrent_shared = None
+            self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
+                self.router.weights, self.output, session=session, name=f"{name}.experts")
+            return
+        self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk")
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill)
@@ -209,7 +216,8 @@ class PreparedQwenMoe:
 
     def functional(self, *, session):
         self.router_projection.functional(session=session)
-        self.routing.functional(session=session)
+        if self.routing is not None:
+            self.routing.functional(session=session)
         self.experts.functional(session=session)
         if self.concurrent_shared is None:
             self.shared.functional(session=session)
@@ -225,6 +233,8 @@ class PreparedQwenMoe:
         else:
             pending = self.concurrent_shared.start(source)
         logits = self.router_projection(source)
+        if self.routing is None:
+            return self.experts(source, router_logits=logits, shared_rows=projected, shared_gate=gate)
         routes = self.routing(logits)
         if getattr(self.experts, "reduces_into_shared", False):
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)

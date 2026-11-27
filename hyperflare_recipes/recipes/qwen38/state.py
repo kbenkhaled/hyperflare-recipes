@@ -32,9 +32,11 @@ class HybridStateLayout(StateLayout):
 
     speculative_tokens: int = 0
     draft_ring_capacity: int = 0
+    breeze_ring: bool = False
 
     @classmethod
-    def build(cls, *, speculative_tokens: int = 0, world_size: int = 1, draft_config=None) -> HybridStateLayout:
+    def build(cls, *, speculative_tokens: int = 0, world_size: int = 1, draft_config=None,
+              breeze_ring: bool = False) -> HybridStateLayout:
         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
             raise ValueError("hybrid state supports zero through seven speculative tokens")
         from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -53,39 +55,60 @@ class HybridStateLayout(StateLayout):
         add("consumed_tokens", (1,), torch.int64)
         add("ple_history", (2,), torch.int64)
         add("rope_delta", (1,), torch.int64)
-        from b12x.attention import qsa
-
-        geometry = qsa.cache_requirements(main_page_size=64, position_axes=3, kv_heads=max(1, 2 // world_size),
-                                         max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn)
-        for layer in QSA_LAYERS:
-            add(f"qsa.{layer}.raw_keys", geometry.raw_k_ring_shape, torch.bfloat16)
-            add(f"qsa.{layer}.raw_positions", geometry.raw_logical_positions_shape, torch.int64)
-            add(f"qsa.{layer}.raw_rope", geometry.raw_rope_positions_shape, torch.int64)
-            add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
-            add(f"qsa.{layer}.boundary_key", geometry.main_k_page_shape, geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_value", geometry.main_v_page_shape, geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_selector", geometry.compressed_page_shape, torch.bfloat16)
+        kv_heads = max(1, 2 // world_size)
         ring = 0
-        if speculative_tokens and draft_config is None:
-            ring = geometry.raw_ring_capacity
-            add("target_residual", (10240,), torch.bfloat16)
-            add("target_residual_position", (3,), torch.int64)
-            add("draft_raw_keys", geometry.raw_k_ring_shape, torch.bfloat16)
-            add("draft_raw_positions", geometry.raw_logical_positions_shape, torch.int64)
-            add("draft_raw_rope", geometry.raw_rope_positions_shape, torch.int64)
-            add("draft_raw_anchor", (1,), torch.int64)
-            add("draft_boundary_key", geometry.main_k_page_shape, geometry.kv_dtype)
-            add("draft_boundary_value", geometry.main_v_page_shape, geometry.kv_dtype)
-            add("draft_boundary_selector", geometry.compressed_page_shape, torch.bfloat16)
-            add("draft_boundary_key_extra", geometry.main_k_page_shape, geometry.kv_dtype)
-            add("draft_boundary_value_extra", geometry.main_v_page_shape, geometry.kv_dtype)
-            add("draft_boundary_selector_extra", geometry.compressed_page_shape, torch.bfloat16)
+        if breeze_ring:
+            raw_window = 4 + speculative_tokens
+            kv_shape, sel_shape = (64, kv_heads, 256), (16, 128)
+            for layer in QSA_LAYERS:
+                add(f"qsa.{layer}.raw_keys", (raw_window, 128), torch.bfloat16)
+                add(f"qsa.{layer}.raw_rope", (raw_window, 3), torch.int32)
+                add(f"qsa.{layer}.boundary_key", kv_shape, torch.float8_e4m3fn)
+                add(f"qsa.{layer}.boundary_value", kv_shape, torch.float8_e4m3fn)
+                add(f"qsa.{layer}.boundary_selector", sel_shape, torch.bfloat16)
+            if speculative_tokens and draft_config is None:
+                ring = raw_window
+                add("target_residual", (10240,), torch.bfloat16)
+                add("target_residual_position", (3,), torch.int64)
+                add("draft_raw_keys", (raw_window, 128), torch.bfloat16)
+                add("draft_raw_rope", (raw_window, 3), torch.int32)
+                for suffix in ("", "_extra"):
+                    add(f"draft_boundary_key{suffix}", kv_shape, torch.float8_e4m3fn)
+                    add(f"draft_boundary_value{suffix}", kv_shape, torch.float8_e4m3fn)
+                    add(f"draft_boundary_selector{suffix}", sel_shape, torch.bfloat16)
+        else:
+            from b12x.attention import qsa
+
+            geometry = qsa.cache_requirements(main_page_size=64, position_axes=3, kv_heads=kv_heads,
+                                             max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn)
+            for layer in QSA_LAYERS:
+                add(f"qsa.{layer}.raw_keys", geometry.raw_k_ring_shape, torch.bfloat16)
+                add(f"qsa.{layer}.raw_positions", geometry.raw_logical_positions_shape, torch.int64)
+                add(f"qsa.{layer}.raw_rope", geometry.raw_rope_positions_shape, torch.int64)
+                add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
+                add(f"qsa.{layer}.boundary_key", geometry.main_k_page_shape, geometry.kv_dtype)
+                add(f"qsa.{layer}.boundary_value", geometry.main_v_page_shape, geometry.kv_dtype)
+                add(f"qsa.{layer}.boundary_selector", geometry.compressed_page_shape, torch.bfloat16)
+            if speculative_tokens and draft_config is None:
+                ring = geometry.raw_ring_capacity
+                add("target_residual", (10240,), torch.bfloat16)
+                add("target_residual_position", (3,), torch.int64)
+                add("draft_raw_keys", geometry.raw_k_ring_shape, torch.bfloat16)
+                add("draft_raw_positions", geometry.raw_logical_positions_shape, torch.int64)
+                add("draft_raw_rope", geometry.raw_rope_positions_shape, torch.int64)
+                add("draft_raw_anchor", (1,), torch.int64)
+                add("draft_boundary_key", geometry.main_k_page_shape, geometry.kv_dtype)
+                add("draft_boundary_value", geometry.main_v_page_shape, geometry.kv_dtype)
+                add("draft_boundary_selector", geometry.compressed_page_shape, torch.bfloat16)
+                add("draft_boundary_key_extra", geometry.main_k_page_shape, geometry.kv_dtype)
+                add("draft_boundary_value_extra", geometry.main_v_page_shape, geometry.kv_dtype)
+                add("draft_boundary_selector_extra", geometry.compressed_page_shape, torch.bfloat16)
         if draft_config is not None:
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
 
             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))
         layout = StateLayout.from_specs(specifications)
-        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring)
+        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, breeze_ring)
 
 
 @dataclass(frozen=True)
@@ -114,7 +137,8 @@ class HybridStatePool(StateStorage):
 
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
-                 storage=None, backed_slots: int | None = None, draft_config=None) -> HybridStatePool:
+                 storage=None, backed_slots: int | None = None, draft_config=None,
+                 breeze_ring: bool = False) -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -122,7 +146,8 @@ class HybridStatePool(StateStorage):
             raise ValueError("backed state slots must include null and live slots within the virtual extent")
         if backed_slots != slots and storage is None:
             raise ValueError("partial state backing requires core storage")
-        layout = HybridStateLayout.build(speculative_tokens=speculative_tokens, world_size=world_size, draft_config=draft_config)
+        layout = HybridStateLayout.build(speculative_tokens=speculative_tokens, world_size=world_size,
+                                         draft_config=draft_config, breeze_ring=breeze_ring)
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate("continuations", (slots, layout.row_bytes), torch.uint8, group="STATE_ROWS",
                                     maximum=torch.cuda.mem_get_info(device)[1] // layout.row_bytes, units=backed_slots))
@@ -373,6 +398,7 @@ def _invalidate_qsa(
     RING: tl.constexpr,
     AXES: tl.constexpr,
     BLOCK: tl.constexpr,
+    BREEZE: tl.constexpr = False,
 ):
     command, layer = tl.program_id(0), tl.program_id(1)
     SLOTS = tl.load(MemoryCapacity)
@@ -388,15 +414,21 @@ def _invalidate_qsa(
         & (raw_slot < RAW_SLOTS)
     )
     live &= (operation == 1) | ((operation == 0) & (source > 0) & (source < SLOTS))
-    logical = tl.load(Pointers + layer * 3).to(tl.pointer_type(tl.int64))
-    rope = tl.load(Pointers + layer * 3 + 1).to(tl.pointer_type(tl.int64))
-    anchor = tl.load(Pointers + layer * 3 + 2).to(tl.pointer_type(tl.int64))
     index = tl.arange(0, BLOCK)
-    tl.store(logical + raw_slot * RING + index, -1, live & (index < RING))
-    tl.store(rope + raw_slot * RING * AXES + index, -1, live & (index < RING * AXES))
-    consumed = tl.load(Consumed + destination * CONSUMED_STRIDE, live, other=0)
-    accepted = tl.load(Accepted + command)
-    tl.store(anchor + raw_slot, consumed - accepted, live)
+    if BREEZE:
+        # Breeze derives ring validity from seq_lens (RoPE position 0 is valid); zeroing
+        # raw_rope_positions keeps invalidated slots tidy without fake null pointers.
+        rope = tl.load(Pointers + layer).to(tl.pointer_type(tl.int32))
+        tl.store(rope + raw_slot * RING * AXES + index, 0, live & (index < RING * AXES))
+    else:
+        logical = tl.load(Pointers + layer * 3).to(tl.pointer_type(tl.int64))
+        rope = tl.load(Pointers + layer * 3 + 1).to(tl.pointer_type(tl.int64))
+        anchor = tl.load(Pointers + layer * 3 + 2).to(tl.pointer_type(tl.int64))
+        tl.store(logical + raw_slot * RING + index, -1, live & (index < RING))
+        tl.store(rope + raw_slot * RING * AXES + index, -1, live & (index < RING * AXES))
+        consumed = tl.load(Consumed + destination * CONSUMED_STRIDE, live, other=0)
+        accepted = tl.load(Accepted + command)
+        tl.store(anchor + raw_slot, consumed - accepted, live)
 
 
 class PreparedStateTransfers:
@@ -443,6 +475,7 @@ class PreparedStateTransfers:
         if exact is not None and exact.pool is not pool:
             raise ValueError("exact checkpoint storage must belong to the transferred pool")
         raw_slots, ring, axes = 0, 0, 0
+        breeze_ring = bool(pool.layout.breeze_ring)
         pointers = []
         for state in self.qsa_states:
             logical, rope, anchor = (
@@ -450,27 +483,41 @@ class PreparedStateTransfers:
                 state.raw_rope_positions,
                 state.raw_interval_start_positions,
             )
-            if (
-                logical.ndim != 2
-                or rope.ndim != 3
-                or rope.shape[:2] != logical.shape
-                or anchor.shape != (logical.shape[0],)
-            ):
-                raise ValueError("QSA raw position tensors have incompatible shapes")
-            shape = (logical.shape[0], logical.shape[1], rope.shape[2])
-            if raw_slots and shape != (raw_slots, ring, axes):
-                raise ValueError("QSA raw-state geometries must agree across layers")
-            raw_slots, ring, axes = shape
-            for tensor in (logical, rope, anchor):
+            if breeze_ring:
+                if rope.ndim != 3 or state.raw_k_ring.shape[:2] != rope.shape[:2]:
+                    raise ValueError("QSA raw position tensors have incompatible shapes")
+                shape = (rope.shape[0], rope.shape[1], rope.shape[2])
+                if raw_slots and shape != (raw_slots, ring, axes):
+                    raise ValueError("QSA raw-state geometries must agree across layers")
+                raw_slots, ring, axes = shape
+                if (state.raw_k_ring.device != device or state.raw_k_ring.dtype != torch.bfloat16
+                        or not state.raw_k_ring.is_contiguous()):
+                    raise ValueError("Breeze QSA raw keys must be contiguous BF16 on the pool device")
+                if rope.device != device or rope.dtype != torch.int32 or not rope.is_contiguous():
+                    raise ValueError("Breeze QSA raw positions must be contiguous int32 on the pool device")
+                pointers.append(rope.data_ptr())
+            else:
                 if (
-                    tensor.device != device
-                    or tensor.dtype != torch.int64
-                    or not tensor.is_contiguous()
+                    logical.ndim != 2
+                    or rope.ndim != 3
+                    or rope.shape[:2] != logical.shape
+                    or anchor.shape != (logical.shape[0],)
                 ):
-                    raise ValueError(
-                        "QSA raw positions must be contiguous int64 on the pool device"
-                    )
-            pointers.append([logical.data_ptr(), rope.data_ptr(), anchor.data_ptr()])
+                    raise ValueError("QSA raw position tensors have incompatible shapes")
+                shape = (logical.shape[0], logical.shape[1], rope.shape[2])
+                if raw_slots and shape != (raw_slots, ring, axes):
+                    raise ValueError("QSA raw-state geometries must agree across layers")
+                raw_slots, ring, axes = shape
+                for tensor in (logical, rope, anchor):
+                    if (
+                        tensor.device != device
+                        or tensor.dtype != torch.int64
+                        or not tensor.is_contiguous()
+                    ):
+                        raise ValueError(
+                            "QSA raw positions must be contiguous int64 on the pool device"
+                        )
+                pointers.append([logical.data_ptr(), rope.data_ptr(), anchor.data_ptr()])
         self.qsa_pointers = (
             torch.tensor(pointers, dtype=torch.int64, device=device)
             if pointers
@@ -529,6 +576,7 @@ class PreparedStateTransfers:
             ring,
             axes,
             triton.next_power_of_2(max(ring * axes, 1)),
+            breeze_ring,
         )
         self._prepared = False
 
@@ -592,6 +640,42 @@ def _checkpoint_raw(Pointers, Backing, Sources, Destinations, Operations, Expect
         tl.store(pointer + slot * ELEMENTS + index, value, mask)
     elif reset:
         tl.store(pointer + slot * ELEMENTS + index, 0 if FIELD == 0 else -1, mask)
+
+
+@triton.jit
+def _checkpoint_breeze_raw(Pointers, Backing, Sources, Destinations, Operations, Expected, Count, Errors, Requests,
+                           RawSlots, ROW_BYTES: tl.constexpr, ELEMENTS: tl.constexpr, RING: tl.constexpr,
+                           FIELD: tl.constexpr, DRAFT: tl.constexpr, BLOCK: tl.constexpr, LIVE: tl.constexpr = 4):
+    command, layer = tl.program_id(0), tl.program_id(1)
+    source, destination = tl.load(Sources + command), tl.load(Destinations + command)
+    operation = tl.load(Operations + command)
+    active = (command < tl.load(Count)) & (destination > 0) & (tl.load(Errors + command) == 0)
+    snapshot = (operation == 0) & (tl.load(RawSlots + command) < 0)
+    restore = (operation == 0) & (tl.load(RawSlots + command) >= 0)
+    reset = operation == 1
+    slot = tl.load(Requests + command) + 1
+    active &= snapshot | restore | reset
+    dtype = tl.bfloat16 if FIELD == 0 else tl.int32
+    pointer = tl.load(Pointers + layer * 2).to(tl.pointer_type(dtype))
+    offset = tl.load(Pointers + layer * 2 + 1)
+    index = tl.arange(0, BLOCK)
+    mask = active & (index < ELEMENTS)
+    endpoint = tl.maximum(tl.load(Expected + command) - (1 if DRAFT else 0), 0)
+    if snapshot:
+        ring_index = index // 128 if FIELD == 0 else index // 3
+        tail = endpoint % 4
+        b_start = endpoint - tail
+        offset_in_ring = (ring_index - (b_start % RING) + RING) % RING
+        valid = offset_in_ring < tail
+        value = tl.load(pointer + slot * ELEMENTS + index, mask & valid, other=0)
+        saved = (Backing + destination * ROW_BYTES + offset).to(tl.pointer_type(dtype))
+        tl.store(saved + index, value, mask)
+    elif restore:
+        saved = (Backing + source * ROW_BYTES + offset).to(tl.pointer_type(dtype))
+        value = tl.load(saved + index, mask, other=0)
+        tl.store(pointer + slot * ELEMENTS + index, value, mask)
+    elif reset:
+        tl.store(pointer + slot * ELEMENTS + index, 0, mask)
 
 
 @triton.jit
@@ -699,24 +783,35 @@ class PreparedCheckpointCaches:
                     value = getattr(state, name)
                     if value.shape[0] != self.page_count or value.device != pool.backing.device or not value.is_contiguous():
                         raise ValueError("checkpoint page pools must share capacity and contiguous device layout")
-            for field, (name, suffix) in enumerate((("raw_k_ring", "raw_keys"),
-                    ("raw_logical_positions", "raw_positions"), ("raw_rope_positions", "raw_rope"),
-                    ("raw_interval_start_positions", "raw_anchor"))):
+            breeze_ring = bool(pool.layout.breeze_ring)
+            raw_fields = (
+                (("raw_k_ring", "raw_keys"), ("raw_rope_positions", "raw_rope"))
+                if breeze_ring
+                else (("raw_k_ring", "raw_keys"), ("raw_logical_positions", "raw_positions"),
+                      ("raw_rope_positions", "raw_rope"), ("raw_interval_start_positions", "raw_anchor"))
+            )
+            kernel = _checkpoint_breeze_raw if breeze_ring else _checkpoint_raw
+            for field, (name, suffix) in enumerate(raw_fields):
                 pointers = []
                 for state, prefix in zip(states, prefixes, strict=True):
                     value, region = getattr(state, name), pool.layout.region(prefix + suffix)
-                    if value.dtype != region.dtype or value.shape[1:] != region.shape and not (field == 3 and value.ndim == 1):
+                    if (value.dtype != region.dtype
+                            or value.shape[1:] != region.shape and not (not breeze_ring and field == 3 and value.ndim == 1)):
                         raise ValueError("checkpoint raw field shape or dtype differs from its storage")
                     if not value.is_contiguous() or value.device != pool.backing.device:
                         raise ValueError("checkpoint raw fields must be contiguous on the state device")
-                    pointers.append((value.data_ptr(), region.offset, state.raw_logical_positions.data_ptr()))
+                    entry = (value.data_ptr(), region.offset) if breeze_ring else (
+                        value.data_ptr(), region.offset, state.raw_logical_positions.data_ptr()
+                    )
+                    pointers.append(entry)
                 pointer = torch.tensor(pointers, device=pool.backing.device, dtype=torch.int64)
                 self.pointers.append(pointer)
                 size = pool.layout.region(prefixes[0] + suffix).nbytes // value.element_size()
-                self.operations.append(compile_kernel(_checkpoint_raw,
+                self.operations.append(compile_kernel(kernel,
                     (pointer, pool.backing, metadata.source_slots, metadata.destination_slots, metadata.operation,
-                     metadata.expected_consumed, metadata.num_ops, metadata.errors, metadata.request_slots, metadata.qsa_slots, pool.layout.row_bytes,
-                     size, ring, field, draft, triton.next_power_of_2(size), slots), (metadata.source_slots.numel(), len(states), 1)))
+                     metadata.expected_consumed, metadata.num_ops, metadata.errors, metadata.request_slots,
+                     metadata.qsa_slots, pool.layout.row_bytes, size, ring, field, draft,
+                     triton.next_power_of_2(size), slots), (metadata.source_slots.numel(), len(states), 1)))
             for part in ((0, 1) if draft else (-1,)):
                 for name, suffix in (("main_k_cache", "boundary_key"), ("main_v_cache", "boundary_value"),
                                       ("compressed_k_cache", "boundary_selector")):

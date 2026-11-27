@@ -78,7 +78,32 @@ class PreparedMLP:
                                        activation_mode=activation_mode, bias=bias, encoded=preencoded)
 
         self.up_projection = projection(source, weights.gate_up, gate_up, "gate_up", gate_up_bias, preencoded=encoded)
-        if supports_fused_swiglu_down(
+        breeze = getattr(session, "breeze", None)
+        self._breeze_swiglu = None
+        if breeze is not None:
+            self.fused_swiglu_down = None
+            self.down_projection = projection(intermediate, weights.down, output, "down", down_bias)
+            if swiglu_alpha != 1.0 or swiglu_beta != 0.0:
+                raise ValueError("Breeze SwiGLU does not support non-default swiglu_alpha or swiglu_beta")
+            from breeze import activation
+            from ignition.preparation.breeze import breeze_op_key
+
+            self.activation_plan = None
+            cache_key = ("swiglu", int(width), float(swiglu_limit), bool(clamp_after_silu), bool(round_silu))
+            self._breeze_swiglu = breeze.get_or_prepare_rows(
+                cache_key,
+                tokens,
+                lambda max_rows: activation.prepare(
+                    inter=int(width),
+                    max_rows=max_rows,
+                    limit=float(swiglu_limit),
+                    clamp_after_silu=bool(clamp_after_silu),
+                    round_silu=bool(round_silu),
+                    device=source.device,
+                ),
+            )
+            self._breeze_swiglu_key = breeze_op_key(self._breeze_swiglu)
+        elif supports_fused_swiglu_down(
             intermediate, weights.down, output,
             activation_mode=activation_mode, down_bias=down_bias, session=session,
         ):
@@ -137,15 +162,21 @@ class PreparedMLP:
             gate_up = self.up_projection(source, **up_kwargs)
             intermediate = torch.empty_strided(intermediate_shape, intermediate_stride, dtype=intermediate_dtype,
                                                device=source.device)
-            hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
-                                      round_silu=self.round_silu, out=intermediate,
-                                      plan=self.activation_plan)
+            if self._breeze_swiglu is not None:
+                torch.ops.breeze.swiglu(gate_up, self._breeze_swiglu_key, intermediate)
+            else:
+                hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
+                                          round_silu=self.round_silu, out=intermediate,
+                                          plan=self.activation_plan)
             result = self.down_projection(intermediate)
             return result if residual is None else result + residual
         self.up_projection(source, **up_kwargs)
-        hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
-                                  round_silu=self.round_silu, out=self.intermediate,
-                                  plan=self.activation_plan)
+        if self._breeze_swiglu is not None:
+            torch.ops.breeze.swiglu(self.gate_up, self._breeze_swiglu_key, self.intermediate)
+        else:
+            hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
+                                      round_silu=self.round_silu, out=self.intermediate,
+                                      plan=self.activation_plan)
         result = self.down_projection(self.intermediate)
         return result if residual is None else result + residual
 

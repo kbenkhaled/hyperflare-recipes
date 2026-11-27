@@ -49,7 +49,8 @@ before committing; a design acknowledgment cannot authorize them.
    default-false opt-ins. Enums, callbacks, schema names, and metadata fields
    cannot serve as alternative model allowlists. Review each member and its
    consumers for a concrete meaning independent of model identity.
-4. **Use FlashInfer/b12x and NVIDIA directly.** Target SM103/SM120/SM121, reuse proven
+4. **Use FlashInfer/b12x, Breeze, and NVIDIA directly.** Target SM103/SM120/SM121
+   with FlashInfer/b12x and SM110 with Breeze, reuse proven
    operators and sampling, and avoid interchangeable backends or portability layers.
    Retain internal paths required to load and serve previously supported models.
    Model core compatibility is required by principle 13.
